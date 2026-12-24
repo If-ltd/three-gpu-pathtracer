@@ -12,6 +12,9 @@ const nodeStruct = new StructTypeNode( {
 // Each reference carries two axis bits, a leaf tag, seven count bits
 // and a 22-bit offset. The input binary tree still has 24-bit slots.
 const NODE_WORDS = 28;
+// Write candidate references before advancing the pointer. Both binary
+// sides have at least one real lane, so the first three writes always fit.
+// The final slot may be full when the last lane is empty.
 const STACK_DEPTH = 60;
 const LEAF = 0x20000000;
 const OFFSET_MASK = 0x3fffff;
@@ -187,9 +190,9 @@ export function wideRaycast( buffers, scalar, opacity, options ) {
 					let l = select(hits.yx, hits.xy, signOrder[n.refs.y >> 30u]);
 					let r = select(hits.wz, hits.zw, signOrder[n.refs.z >> 30u]);
 					let c = select(vec4u(r,l), vec4u(l,r), signOrder[n.refs.x >> 30u]);
-					if (c.w != 0u) { pointer++; stack[pointer] = c.w; }
-					if (c.z != 0u) { pointer++; stack[pointer] = c.z; }
-					if (c.y != 0u) { pointer++; stack[pointer] = c.y; }
+					stack[pointer + 1] = c.w; pointer += i32(c.w != 0u);
+					stack[pointer + 1] = c.z; pointer += i32(c.z != 0u);
+					stack[pointer + 1] = c.y; pointer += i32(c.y != 0u);
 					if (c.x != 0u) { pointer++; stack[pointer] = c.x; }
 				}
 			}

@@ -68,11 +68,10 @@ export function packTraversalScene( data ) {
 const texelSizes = { r8unorm: 1, rg8unorm: 2, rgba8unorm: 4, 'rgba8unorm-srgb': 4,
 	r16float: 2, rg16float: 4, rgba16float: 8, r32float: 4, rg32float: 8, rgba32float: 16, r32uint: 4 };
 
-async function readTexture( device, texture ) {
+function textureUpload( device, texture ) {
 
 	const bytes = texelSizes[ texture.format ];
 	if ( ! bytes ) throw new Error( 'Unsupported WaveFront texture ' + texture.format );
-	const encoder = device.createCommandEncoder();
 	const levels = [];
 	let size = 0;
 	for ( let mipLevel = 0; mipLevel < texture.mipLevelCount; mipLevel ++ ) {
@@ -85,23 +84,29 @@ async function readTexture( device, texture ) {
 		size += bytesPerRow * height * layers;
 
 	}
-	const buffer = device.createBuffer( { size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ } );
-	try {
+	// Map straight into the outgoing packet without a second full texture copy.
+	return { length: size, async copyTo( packet, start ) {
 
-		for ( const { mipLevel, width, height, layers, bytesPerRow, offset } of levels ) {
+		const encoder = device.createCommandEncoder();
+		const buffer = device.createBuffer( { size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ } );
+		try {
 
-			encoder.copyTextureToBuffer( { texture, mipLevel }, { buffer, bytesPerRow, offset, rowsPerImage: height }, [ width, height, layers ] );
+			for ( const { mipLevel, width, height, layers, bytesPerRow, offset } of levels ) {
+
+				encoder.copyTextureToBuffer( { texture, mipLevel }, { buffer, bytesPerRow, offset, rowsPerImage: height }, [ width, height, layers ] );
+
+			}
+			device.queue.submit( [ encoder.finish() ] );
+			await buffer.mapAsync( GPUMapMode.READ );
+			packet.set( new Uint8Array( buffer.getMappedRange() ), start );
+
+		} finally {
+
+			buffer.destroy();
 
 		}
-		device.queue.submit( [ encoder.finish() ] );
-		await buffer.mapAsync( GPUMapMode.READ );
-		return new Uint8Array( buffer.getMappedRange().slice( 0 ) );
 
-	} finally {
-
-		buffer.destroy();
-
-	}
+	} };
 
 }
 
@@ -175,7 +180,7 @@ function record( tracer, cache, query, scene ) {
 			const reuse = ! storage && previous && previous.revision === revision ? previous.id : null;
 			const id = add( { kind: 'texture', format, width, height, layers, levels, dimension,
 				array: t.isArrayTexture === true || t.isDataArrayTexture === true || ( dimension === '2d' && layers > 1 ), storage, reuse }, t,
-				storage || reuse !== null ? null : () => readTexture( backend.device, gpu ) );
+				storage || reuse !== null ? null : textureUpload( backend.device, gpu ) );
 			if ( ! storage ) nextCache.set( gpu, { id, revision } );
 			return id;
 
@@ -243,21 +248,16 @@ function record( tracer, cache, query, scene ) {
 async function encode( plan, target, present, geometry ) {
 
 	let size = 0;
-	const chunks = plan ? await Promise.all( plan.uploads.map( ( { data } ) => typeof data === 'function' ? data() : data ) ) : [];
-	if ( plan ) {
+	const uploads = plan?.uploads ?? [];
+	for ( const { descriptor, data } of uploads ) {
 
-		for ( const [ i, { descriptor } ] of plan.uploads.entries() ) {
-
-			descriptor.offset = size;
-			size += chunks[ i ].length;
-
-		}
+		descriptor.offset = size;
+		size += data.length;
 
 	}
 	if ( geometry ) {
 
 		plan.graph.geometry = size;
-		chunks.push( geometry );
 		size += geometry.length;
 
 	}
@@ -265,13 +265,20 @@ async function encode( plan, target, present, geometry ) {
 	const packet = new Uint8Array( 16 + json.length + size );
 	new Uint32Array( packet.buffer, 0, 4 ).set( [ packet.length - 16, json.length, target, Number( present ) ] );
 	packet.set( json, 16 );
-	let offset = 16 + json.length;
-	for ( const bytes of chunks ) {
+	const start = 16 + json.length;
+	const reads = [];
+	for ( const { descriptor, data } of uploads ) {
 
-		packet.set( bytes, offset );
-		offset += bytes.length;
+		if ( data.copyTo ) reads.push( data.copyTo( packet, start + descriptor.offset ) );
 
 	}
+	for ( const { descriptor, data } of uploads ) {
+
+		if ( ! data.copyTo ) packet.set( data, start + descriptor.offset );
+
+	}
+	if ( geometry ) packet.set( geometry, start + plan.graph.geometry );
+	await Promise.all( reads );
 	return packet;
 
 }
@@ -331,7 +338,7 @@ export class NativeTraversal {
 		this.filter = {
 			graph: { guides, samples },
 			uploads: guides.map( ( descriptor, i ) => ( {
-				descriptor, data: () => readTexture( device, textures[ i ] ),
+				descriptor, data: textureUpload( device, textures[ i ] ),
 			} ) ),
 		};
 		this.reset();
@@ -423,7 +430,11 @@ export class NativeTraversal {
 			// The network already rounds the final result to binary16. Expand once
 			// for the renderer and reuse these exact values for the lighting cache.
 			const pixels = new Float32Array( new Float16Array( frame.buffer, frame.byteOffset + offset, bytes / 2 ) );
-			this.pixels = { base: pixels.subarray( 0, bytes / 4 ), irradiance: pixels.subarray( bytes / 4 ) };
+			const half = new Uint16Array( frame.buffer, frame.byteOffset + offset, bytes / 2 );
+			this.pixels = {
+				base: pixels.subarray( 0, bytes / 4 ), irradiance: pixels.subarray( bytes / 4 ),
+				packed: { base: half.subarray( 0, bytes / 4 ), irradiance: half.subarray( bytes / 4 ) },
+			};
 			for ( const [ i, plane ] of planes.entries() ) {
 
 				backend.device.queue.writeTexture( { texture: backend.get( plane ).texture }, pixels,
