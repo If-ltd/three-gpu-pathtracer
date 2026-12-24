@@ -1,3 +1,4 @@
+import { wideRaycast, refitWideNodes } from './WideBVH.js';
 import { pipelineWgslTagFn } from 'three-mesh-bvh/webgpu';
 import { BackSide, FrontSide, DoubleSide, BufferAttribute, BufferGeometry, StorageBufferAttribute, StructTypeNode, Vector4, SkinnedMesh, RepeatWrapping, ClampToEdgeWrapping, MirroredRepeatWrapping, NearestFilter } from 'three/webgpu';
 import { BVHComputeData, intersectRayTriangle, bvhNodeBoundsStruct, bvhNodeStruct, rayStruct, wgslTagFn } from 'three-mesh-bvh/webgpu';
@@ -416,7 +417,11 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 			`,
 		};
 
-		fns.raycastFirstHit = this.getShapecastFn( {
+		const cast = options => 'wideNodes' in storage
+			? wideRaycast( storage, scratchRayScalar, baseOpacityScalar, options )
+			: this.getShapecastFn( options );
+
+		fns.raycastFirstHit = cast( {
 			...raycastOptions,
 			name: 'raycastFirstHit',
 			prefixFn: pipelineWgslTagFn(113)`
@@ -428,7 +433,7 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 			`,
 		} );
 
-		fns.raycastShadow = this.getShapecastFn( {
+		fns.raycastShadow = cast( {
 			...raycastOptions,
 			name: 'raycastShadow',
 			terminateOnHit: true,
@@ -466,6 +471,13 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 
 		this.bvhMap.clear();
 		this.useTransparencyRaycastFn();
+
+	}
+
+	updateTransforms() {
+
+		super.updateTransforms();
+		if ( 'wideNodes' in this.storage ) refitWideNodes( this );
 
 	}
 

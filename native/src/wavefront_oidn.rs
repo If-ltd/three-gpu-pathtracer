@@ -3,9 +3,14 @@
 use super::*;
 
 #[derive(Deserialize)]
-pub(super) struct FilterGraph {
+pub(super) struct View {
     samples: u32,
     guides: [Resource; 2],
+}
+#[derive(Deserialize)]
+pub(super) struct FilterGraph {
+    #[serde(flatten)]
+    view: View,
     resources: Vec<Resource>,
     programs: Vec<String>,
     commands: Vec<Command>,
@@ -24,6 +29,8 @@ struct Range {
 pub(super) struct Filter {
     pub(super) samples: u32,
     passes: Vec<Vec<Dispatch>>,
+    programs: Vec<Program>,
+    commands: Vec<Command>,
     resources: Vec<Binding>,
     early: Option<Range>,
     complete: Range,
@@ -40,18 +47,7 @@ impl Filter {
         {
             return Err("Invalid OIDN graph size".into());
         }
-        let mut resources = Vec::new();
-        let input =
-            |t: &wgpu::Texture| Binding::Texture(t.clone(), t.create_view(&Default::default()));
-        resources.push(input(&planes[0]));
-        for guide in graph.guides {
-            let binding = gpu.bind(None, guide, data, &[])?;
-            let tex = binding.texture()?;
-            if tex.size() != planes[0].size() || tex.format() != Format::Rgba8Unorm {
-                return Err("Invalid OIDN guide".into());
-            }
-            resources.push(binding);
-        }
+        let mut resources = Self::inputs(gpu, graph.view.guides, &planes[0], data)?;
         for entry in graph.resources {
             resources.push(gpu.bind(None, entry, data, &[])?);
         }
@@ -60,24 +56,72 @@ impl Filter {
             .into_iter()
             .map(|s| gpu.pipeline(s))
             .collect::<Result<Vec<_>>>()?;
-        let mut passes = Vec::new();
-        for plane in planes {
-            resources[0] = input(plane);
-            passes.push(dispatches(
-                gpu,
-                None,
-                &graph.commands,
-                &programs,
-                &resources,
-            )?);
-        }
-        Ok(Self {
-            samples: graph.samples,
+        let mut filter = Self {
+            samples: graph.view.samples,
             resources,
-            passes,
+            commands: graph.commands,
+            programs,
+            passes: Vec::new(),
             early: graph.early,
             complete: graph.complete,
-        })
+        };
+        filter.bind_inputs(gpu, planes)?;
+        Ok(filter)
+    }
+
+    fn inputs(
+        gpu: &mut Gpu,
+        guides: [Resource; 2],
+        plane: &wgpu::Texture,
+        data: &[u8],
+    ) -> Result<Vec<Binding>> {
+        let mut inputs = vec![Binding::Texture(
+            plane.clone(),
+            plane.create_view(&Default::default()),
+        )];
+        for guide in guides {
+            let binding = gpu.bind(None, guide, data, &[])?;
+            let tex = binding.texture()?;
+            if tex.size() != plane.size() || tex.format() != Format::Rgba8Unorm {
+                return Err("Invalid OIDN guide".into());
+            }
+            inputs.push(binding);
+        }
+        Ok(inputs)
+    }
+
+    // Camera motion invalidates the rasterized guides and HDR planes only.
+    // Retain the model, tile uniforms and activation allocations in this session.
+    pub(super) fn update(
+        &mut self,
+        gpu: &mut Gpu,
+        view: View,
+        planes: &[wgpu::Texture],
+        data: &[u8],
+    ) -> Result<()> {
+        if self.resources[0].texture()?.size() != planes[0].size() {
+            return Err("Incompatible resident OIDN size".into());
+        }
+        self.samples = view.samples;
+        self.resources
+            .splice(..3, Self::inputs(gpu, view.guides, &planes[0], data)?);
+        self.bind_inputs(gpu, planes)
+    }
+
+    fn bind_inputs(&mut self, gpu: &Gpu, planes: &[wgpu::Texture]) -> Result<()> {
+        self.passes.clear();
+        for plane in planes {
+            self.resources[0] =
+                Binding::Texture(plane.clone(), plane.create_view(&Default::default()));
+            self.passes.push(dispatches(
+                gpu,
+                None,
+                &self.commands,
+                &self.programs,
+                &self.resources,
+            )?);
+        }
+        Ok(())
     }
 
     pub(super) fn encode(

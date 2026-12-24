@@ -1,3 +1,4 @@
+import { enableWideNodes } from './nodes/WideBVH.js';
 import { NativeTraversal, packTraversalScene } from './NativeTraversal.js';
 import { pipelineWgslTagFn } from 'three-mesh-bvh/webgpu';
 import { Box3, DataTexture, LinearFilter, Vector2, Scene, PerspectiveCamera, Color, NoToneMapping, FloatType, Timer, StorageTexture, MeshBasicNodeMaterial, Matrix4, WebGPUCoordinateSystem } from 'three/webgpu';
@@ -1030,6 +1031,11 @@ export class WebGPUPathTracer {
 
 	/** Precompile the current offline graph without accumulating or displaying samples. */
 	async prepareAsync() {
+
+		// Resolve the native backend first: hardware traversal needs the
+		// original hierarchy only for instance/triangle mapping.
+		if ( this._bvhData && this._renderer.backend.device.adapterInfo?.vendor === 'apple' && this._pathTracer.nativeTraversal?.worker.backend !== 'ray-query' &&
+			enableWideNodes( this._bvhData ) ) this._pathTracer.setBVHData( this._bvhData );
 
 		const pause = this.pause;
 		this.pause = true;

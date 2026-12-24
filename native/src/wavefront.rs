@@ -16,6 +16,8 @@ const STEPS: usize = 32;
 #[derive(Deserialize)]
 struct Graph {
     oidn: Option<oidn::FilterGraph>,
+    #[serde(rename = "oidnUpdate")]
+    oidn_update: Option<oidn::View>,
     resources: Vec<Resource>,
     programs: Option<Vec<String>>,
     geometry: Option<usize>,
@@ -688,7 +690,7 @@ impl Plan {
         geometry: Option<&Geometry>,
         graph: Graph,
         data: &[u8],
-        previous: Option<Self>,
+        mut previous: Option<Self>,
     ) -> Result<Self> {
         if graph.stages.is_empty()
             || graph.stages.len() > 8
@@ -711,6 +713,7 @@ impl Plan {
             })
             .collect::<Result<Vec<_>>>()?;
         let get = |i: usize| resources.get(i).ok_or("Invalid resource index");
+        let previous_filter = previous.as_mut().and_then(|plan| plan.filter.take());
         let programs = match graph.programs {
             Some(sources) => sources
                 .into_iter()
@@ -754,10 +757,19 @@ impl Plan {
         }
         Ok(Self {
             programs,
-            filter: graph
-                .oidn
-                .map(|graph| oidn::Filter::new(gpu, graph, &planes, data))
-                .transpose()?,
+            filter: match (graph.oidn, graph.oidn_update) {
+                (Some(graph), None) => {
+                    drop(previous_filter);
+                    Some(oidn::Filter::new(gpu, graph, &planes, data)?)
+                }
+                (None, Some(view)) => {
+                    let mut filter = previous_filter.ok_or("Missing resident OIDN plan")?;
+                    filter.update(gpu, view, &planes, data)?;
+                    Some(filter)
+                }
+                (None, None) => None,
+                _ => return Err("Multiple OIDN plans".into()),
+            },
             preview: None,
             resources,
             commands,

@@ -318,10 +318,10 @@ export class NativeTraversal {
 		const guides = textures.map( t => ( { kind: 'texture', format: t.format, width, height, layers: 1,
 			levels: 1, dimension: '2d', array: false, storage: false } ) );
 		this.filter = {
-			graph: { ...this.network.graph, guides, samples },
-			uploads: [ ...this.network.uploads, ...guides.map( ( descriptor, i ) => ( {
+			graph: { guides, samples },
+			uploads: guides.map( ( descriptor, i ) => ( {
 				descriptor, data: () => readTexture( device, textures[ i ] ),
-			} ) ) ],
+			} ) ),
 		};
 		this.reset();
 
@@ -343,7 +343,16 @@ export class NativeTraversal {
 		if ( this.geometryDirty && ! geometry ) throw new Error( 'Invalid updated Ray Query geometry' );
 		if ( plan && this.filter ) {
 
-			plan.graph.oidn = this.filter.graph;
+			if ( this.network === this.uploadedNetwork ) {
+
+				plan.graph.oidnUpdate = this.filter.graph;
+
+			} else {
+
+				plan.graph.oidn = { ...this.network.graph, ...this.filter.graph };
+				plan.uploads.push( ...this.network.uploads );
+
+			}
 			plan.uploads.push( ...this.filter.uploads );
 
 		}
@@ -353,6 +362,7 @@ export class NativeTraversal {
 
 			this.cache = plan.nextCache;
 			this.programs = programs;
+			this.uploadedNetwork = this.network;
 
 		}
 		if ( generation !== tracer._adaptiveGeneration ) return false;

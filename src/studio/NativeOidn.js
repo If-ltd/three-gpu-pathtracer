@@ -42,6 +42,52 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 
 }
 
+// The preview completes before the final pass starts. They have separate
+// tile uniforms but may share scratch buffers. Keep each pass's internal
+// aliases intact and never alias an input, weight, uniform or frame output.
+function shareScratch( resources, commands, uploads, early, final ) {
+
+	const scratch = range => {
+
+		const ids = new Set();
+		for ( const cmd of commands.slice( range.start, range.end ) ) {
+
+			for ( const id of cmd.groups.flat() ) if ( id >= 3 ) ids.add( id );
+
+		}
+		return ids;
+
+	};
+	const initialized = new Set( uploads.map( entry => entry.descriptor ) );
+	const small = scratch( early ), full = scratch( final );
+	const size = id => resources[ id - 3 ].size;
+	const candidates = ids => [ ...ids ].filter( id => {
+
+		const resource = resources[ id - 3 ];
+		return resource.kind === 'storage' && ! initialized.has( resource ) && id !== early.output && id !== final.output &&
+			! ( small.has( id ) && full.has( id ) );
+
+	} ).sort( ( a, b ) => size( b ) - size( a ) );
+	const available = candidates( full );
+	const aliases = new Map();
+	for ( const id of candidates( small ) ) {
+
+		const match = available.findLastIndex( other => size( other ) >= size( id ) );
+		if ( match !== - 1 ) aliases.set( id, available.splice( match, 1 )[ 0 ] );
+
+	}
+	const ids = new Map();
+	const packed = resources.filter( ( entry, i ) => ! aliases.has( i + 3 ) );
+	let next = 3;
+	for ( let i = 3; i < resources.length + 3; i ++ ) if ( ! aliases.has( i ) ) ids.set( i, next ++ );
+	const remap = id => id < 3 ? id : ids.get( aliases.get( id ) ?? id );
+	for ( const cmd of commands ) cmd.groups = cmd.groups.map( group => group.map( remap ) );
+	early.output = remap( early.output );
+	final.output = remap( final.output );
+	return packed;
+
+}
+
 export async function recordOidn( device, guide, createNetwork, preview ) {
 
 	const resources = [], programs = [], commands = [], uploads = [];
@@ -59,7 +105,7 @@ export async function recordOidn( device, guide, createNetwork, preview ) {
 	};
 	const grid = ( w, h ) => [ Math.ceil( w / 8 ), Math.ceil( h / 8 ), 1 ];
 	const spatial = new Map();
-	const pipeline = ( { compute } ) => ( { id: program( compute.module.code ), blocks: spatial.get( compute.module.code ), getBindGroupLayout: i => i } );
+	const pipeline = ( { compute } ) => ( { id: program( compute.module.code ), spatial: spatial.get( compute.module.code ), getBindGroupLayout: i => i } );
 	const encoder = {
 		beginComputePass() {
 
@@ -72,10 +118,10 @@ export async function recordOidn( device, guide, createNetwork, preview ) {
 
 					// Studio's spatial kernel assigns four pixels and one output
 					// block to each lane. Both convolutions preserve spatial dimensions.
-					if ( current.blocks ) {
+					if ( current.spatial ) {
 
 						const [ width, height ] = groups[ 0 ].at( - 1 ).dimensions();
-						x = Math.ceil( Math.ceil( width / 4 ) * current.blocks / 32 );
+						x = Math.ceil( Math.ceil( width / 4 ) * current.spatial.blocks / current.spatial.lanes );
 						y = height;
 						z = 1;
 
@@ -91,7 +137,7 @@ export async function recordOidn( device, guide, createNetwork, preview ) {
 		finish() {},
 	};
 	const recorder = {
-		limits: device.limits, features: device.features,
+		adapterInfo: device.adapterInfo, limits: device.limits, features: device.features,
 		queue: {
 			submit() {},
 			async onSubmittedWorkDone() {},
@@ -131,7 +177,7 @@ export async function recordOidn( device, guide, createNetwork, preview ) {
 		createComputePipelineAsync: async descriptor => pipeline( descriptor ),
 	};
 	const width = guide.width, height = guide.height;
-	const network = await createNetwork( recorder, ( code, blocks ) => spatial.set( code, blocks ) );
+	const network = await createNetwork( recorder, ( code, blocks, lanes ) => spatial.set( code, { blocks, lanes } ) );
 	async function record( small ) {
 
 		const w = small ? Math.ceil( width / 2 ) : width;
@@ -171,7 +217,8 @@ export async function recordOidn( device, guide, createNetwork, preview ) {
 
 		const early = preview ? await record( true ) : undefined;
 		const final = await record( false );
-		return { graph: { resources, programs, commands, early, final }, uploads };
+		const packed = early ? shareScratch( resources, commands, uploads, early, final ) : resources;
+		return { graph: { resources: packed, programs, commands, early, final }, uploads };
 
 	} finally {
 
