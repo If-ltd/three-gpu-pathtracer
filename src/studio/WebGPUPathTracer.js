@@ -730,6 +730,7 @@ export class WebGPUPathTracer {
 		this.scene = scene;
 		this._bvhData = bvhData;
 		this._pathTracer.setBVHData( bvhData );
+		this._pathTracer.nativeTraversal?.updateGeometry( bvhData );
 		this.setCamera( camera );
 		this.updateEnvironment();
 		this.updateLights();
@@ -854,6 +855,7 @@ export class WebGPUPathTracer {
 
 		this.scene.updateMatrixWorld( true );
 		this._bvhData.updateTransforms();
+		this._pathTracer.nativeTraversal?.updateGeometry( this._bvhData );
 		this.reset();
 
 	}
@@ -972,7 +974,7 @@ export class WebGPUPathTracer {
 
 	}
 
-	/** Bind a persistent intersection worker to this immutable Studio scene. */
+	/** Bind a persistent intersection worker to this Studio scene. */
 	async connectTraversal( host ) {
 
 		if ( ! this._pathTracer.sparseAccumulation ) return null;
@@ -980,7 +982,7 @@ export class WebGPUPathTracer {
 		if ( ! scene ) return null;
 		const worker = await host.open( scene );
 		if ( ! worker ) return null;
-		this._pathTracer.nativeTraversal = new NativeTraversal( worker );
+		this._pathTracer.nativeTraversal = new NativeTraversal( worker, this._bvhData );
 		return worker.backend;
 
 	}

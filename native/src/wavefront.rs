@@ -2,7 +2,8 @@
 // order. All mutable path state belongs to this device for the whole capture.
 use super::*;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use wgpu::{Device, Queue, TextureFormat as Format, TextureUsages as Usage};
 
 const MAX_BYTES: usize = 512 << 20;
@@ -12,7 +13,8 @@ const STEPS: usize = 32;
 #[derive(Deserialize)]
 struct Graph {
     resources: Vec<Resource>,
-    programs: Vec<String>,
+    programs: Option<Vec<String>>,
+    geometry: Option<usize>,
     #[serde(default)]
     labels: Vec<String>,
     commands: Vec<Command>,
@@ -32,6 +34,7 @@ enum Resource {
     },
     Storage {
         size: usize,
+        reuse: Option<usize>,
         offset: Option<usize>,
     },
     Mesh,
@@ -108,15 +111,78 @@ struct Program {
     query: bool,
     used: Vec<(usize, usize)>,
 }
+struct Geometry {
+    vertices: Vec<u8>,
+    mesh: wgpu::Buffer,
+    tlas: wgpu::Tlas,
+}
+
+// Only immutable sampled textures are shared across sessions. Compare exact
+// padded mip bytes and layout, never renderer-owned IDs or approximate keys.
+struct CachedTexture {
+    bytes: Vec<u8>,
+    array: bool,
+    binding: Binding,
+}
+const TEXTURE_BUDGET: usize = 96 << 20;
+const PIPELINE_LIMIT: usize = 128;
 struct Gpu {
     device: Device,
     queue: Queue,
-    geometry: Option<(wgpu::Buffer, wgpu::Tlas)>,
+    query: bool,
+    textures: VecDeque<CachedTexture>,
+    cache_bytes: usize,
+    last_geometry: Option<Arc<Geometry>>,
     pipelines: HashMap<String, Program>,
 }
 
 impl Gpu {
-    fn bind(&self, resource: Resource, data: &[u8], previous: &[Binding]) -> Result<Binding> {
+    fn geometry(
+        &mut self,
+        vertices: Vec<u8>,
+        sessions: &HashMap<u32, Session>,
+    ) -> Option<Arc<Geometry>> {
+        if !self.query {
+            return None;
+        }
+        if let Some(found) = self
+            .last_geometry
+            .iter()
+            .chain(sessions.values().filter_map(|s| s.geometry.as_ref()))
+            .find(|g| g.vertices == vertices)
+        {
+            return Some(found.clone());
+        }
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let mesh = self.device.create_buffer_init(&BufferInitDescriptor {
+            label: None,
+            contents: &vertices,
+            usage: BufferUsages::STORAGE | BufferUsages::BLAS_INPUT,
+        });
+        let tlas = build_as(
+            &self.device,
+            &mut encoder,
+            &mesh,
+            16,
+            wgpu::AccelerationStructureGeometryFlags::empty(),
+        );
+        self.queue.submit([encoder.finish()]);
+        let result = Arc::new(Geometry {
+            vertices,
+            mesh,
+            tlas,
+        });
+        self.last_geometry = Some(result.clone());
+        Some(result)
+    }
+
+    fn bind(
+        &mut self,
+        geometry: Option<&Geometry>,
+        resource: Resource,
+        data: &[u8],
+        previous: &[Binding],
+    ) -> Result<Binding> {
         let buffer = |size: usize, offset: Option<usize>, usage| -> Result<Binding> {
             if size == 0 || size > MAX_BYTES || size % 4 != 0 {
                 return Err("Invalid WaveFront buffer".into());
@@ -141,14 +207,25 @@ impl Gpu {
         };
         match resource {
             Resource::Mesh => Ok(Binding::Buffer(
-                self.geometry.as_ref().ok_or("Missing BLAS")?.0.clone(),
+                geometry.ok_or("Missing BLAS")?.mesh.clone(),
             )),
             Resource::Uniform { size, offset } => buffer(
                 size,
                 Some(offset),
                 BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             ),
-            Resource::Storage { size, offset } => buffer(
+            Resource::Storage {
+                size,
+                reuse: Some(i),
+                offset: None,
+            } => {
+                let b = previous.get(i).ok_or("Missing scene buffer")?.buffer()?;
+                if b.size() != size as u64 || !b.usage().contains(BufferUsages::STORAGE) {
+                    return Err("Invalid scene buffer reuse".into());
+                }
+                Ok(Binding::Buffer(b.clone()))
+            }
+            Resource::Storage { size, offset, .. } => buffer(
                 size,
                 offset,
                 BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_SRC,
@@ -221,6 +298,45 @@ impl Gpu {
                     height,
                     depth_or_array_layers: layers,
                 };
+                let mut source = None;
+                if !storage {
+                    let start = offset.ok_or("Missing sampled texture")?;
+                    if levels > size.max_mips(dimension) {
+                        return Err("Invalid mip count".into());
+                    }
+                    let mut end = start;
+                    for mip in 0..levels {
+                        let e = size.mip_level_size(mip, dimension);
+                        let pitch = (u64::from(e.width)
+                            * u64::from(format.block_copy_size(None).unwrap()))
+                        .next_multiple_of(256);
+                        end = pitch
+                            .checked_mul(e.height.into())
+                            .and_then(|n| n.checked_mul(e.depth_or_array_layers.into()))
+                            .and_then(|n| end.checked_add(n as usize))
+                            .ok_or("Texture overflow")?;
+                    }
+                    let bytes = data.get(start..end).ok_or("Missing mip data")?;
+                    if let Some(i) = self.textures.iter().position(|entry| {
+                        let Binding::Texture(t, _) = &entry.binding else {
+                            return false;
+                        };
+                        entry.array == array
+                            && t.format() == format
+                            && t.dimension() == dimension
+                            && t.size() == size
+                            && t.mip_level_count() == levels
+                            && entry.bytes == bytes
+                    }) {
+                        let entry = self.textures.remove(i).unwrap();
+                        let binding = entry.binding.clone();
+                        self.textures.push_back(entry);
+                        return Ok(binding);
+                    }
+                    if bytes.len() <= TEXTURE_BUDGET {
+                        source = Some(bytes);
+                    }
+                }
                 let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                     label: None,
                     size,
@@ -264,13 +380,25 @@ impl Gpu {
                     dimension: array.then_some(wgpu::TextureViewDimension::D2Array),
                     ..Default::default()
                 });
-                Ok(Binding::Texture(texture, view))
+                let binding = Binding::Texture(texture, view);
+                if let Some(bytes) = source {
+                    while self.cache_bytes + bytes.len() > TEXTURE_BUDGET {
+                        self.cache_bytes -= self.textures.pop_front().unwrap().bytes.len();
+                    }
+                    self.cache_bytes += bytes.len();
+                    self.textures.push_back(CachedTexture {
+                        array,
+                        bytes: bytes.to_vec(),
+                        binding: binding.clone(),
+                    });
+                }
+                Ok(binding)
             }
         }
     }
 
     fn pipeline(&mut self, source: String) -> Result<Program> {
-        let query = self.geometry.is_some()
+        let query = self.query
             && (source.contains("fn raycastFirstHit(") || source.contains("fn raycastShadow("));
         if let Some(pipeline) = self.pipelines.get(&source) {
             return Ok(pipeline.clone());
@@ -333,6 +461,9 @@ impl Gpu {
             query,
             used,
         };
+        if self.pipelines.len() >= PIPELINE_LIMIT {
+            self.pipelines.clear();
+        }
         self.pipelines.insert(source, program.clone());
         Ok(program)
     }
@@ -440,6 +571,7 @@ impl LightingPreview {
 }
 
 struct Plan {
+    programs: Vec<Program>,
     preview: Option<LightingPreview>,
     resources: Vec<Binding>,
     commands: Vec<Dispatch>,
@@ -472,27 +604,42 @@ pub(super) fn map(device: &Device, buffer: &wgpu::Buffer) -> Result<()> {
     Ok(())
 }
 impl Plan {
-    fn new(gpu: &mut Gpu, graph: Graph, data: &[u8], previous: &[Binding]) -> Result<Self> {
+    fn new(
+        gpu: &mut Gpu,
+        geometry: Option<&Geometry>,
+        graph: Graph,
+        data: &[u8],
+        previous: Option<Self>,
+    ) -> Result<Self> {
         if graph.stages.is_empty()
             || graph.stages.len() > 8
             || graph.commands.len() > 256
             || graph.resources.len() > 1024
-            || graph.programs.len() > 64
+            || graph.programs.as_ref().is_some_and(|p| p.len() > 64)
         {
             return Err("Invalid graph size".into());
         }
         let resources = graph
             .resources
             .into_iter()
-            .map(|r| gpu.bind(r, data, previous))
+            .map(|r| {
+                gpu.bind(
+                    geometry,
+                    r,
+                    data,
+                    previous.as_ref().map_or(&[][..], |p| &p.resources[..]),
+                )
+            })
             .collect::<Result<Vec<_>>>()?;
         let get = |i: usize| resources.get(i).ok_or("Invalid resource index");
-        let programs = graph
-            .programs
-            .into_iter()
-            .map(|s| gpu.pipeline(s))
-            .collect::<Result<Vec<_>>>()?;
-        if gpu.geometry.is_some() && programs.iter().filter(|p| p.query).count() != 2 {
+        let programs = match graph.programs {
+            Some(sources) => sources
+                .into_iter()
+                .map(|s| gpu.pipeline(s))
+                .collect::<Result<Vec<_>>>()?,
+            None => previous.ok_or("Missing cached programs")?.programs,
+        };
+        if gpu.query && programs.iter().filter(|p| p.query).count() != 2 {
             return Err("Expected both Studio radiance and shadow Ray Query kernels".into());
         }
         let mut commands = Vec::new();
@@ -527,7 +674,7 @@ impl Plan {
                     layout: &pipeline.get_bind_group_layout(1),
                     entries: &[wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: gpu.geometry.as_ref().unwrap().1.as_binding(),
+                        resource: geometry.ok_or("Missing TLAS")?.tlas.as_binding(),
                     }],
                 }));
             }
@@ -575,6 +722,7 @@ impl Plan {
             }
         }
         Ok(Self {
+            programs,
             preview: None,
             resources,
             commands,
@@ -779,10 +927,28 @@ impl Plan {
     }
 }
 
+const OPEN: u32 = 1;
+const STEP: u32 = 2;
+const CLOSE: u32 = 3;
+struct Session {
+    geometry: Option<Arc<Geometry>>,
+    plan: Option<Plan>,
+    labels: Vec<String>,
+}
+pub(super) fn first_open(input: &mut impl Read) -> Result<u32> {
+    let mut header = [0; 8];
+    input.read_exact(&mut header)?;
+    if word(&header, 0) != OPEN || word(&header, 1) == 0 {
+        return Err("Expected session open".into());
+    }
+    Ok(word(&header, 1))
+}
+
 pub fn run(
     adapter: &wgpu::Adapter,
     vertices: Vec<u8>,
     rt: bool,
+    first: u32,
     mut input: impl Read,
     mut output: impl Write,
 ) -> Result<()> {
@@ -805,35 +971,65 @@ pub fn run(
     let mut profile = path
         .map(|path| wavefront_profile::Profile::new(&device, &queue, path))
         .transpose()?;
-    let geometry = rt.then(|| {
-        let mut encoder = device.create_command_encoder(&Default::default());
-        let mesh = device.create_buffer_init(&BufferInitDescriptor {
-            label: None,
-            contents: &vertices,
-            usage: BufferUsages::STORAGE | BufferUsages::BLAS_INPUT,
-        });
-        let tlas = build_as(
-            &device,
-            &mut encoder,
-            &mesh,
-            16,
-            wgpu::AccelerationStructureGeometryFlags::empty(),
-        );
-        queue.submit([encoder.finish()]);
-        (mesh, tlas)
-    });
-    drop(vertices);
     let mut gpu = Gpu {
         device,
         queue,
-        geometry,
+        query: rt,
+        textures: VecDeque::new(),
+        cache_bytes: 0,
+        last_geometry: None,
         pipelines: HashMap::new(),
     };
-    output.write_all(&[if rt { 2 } else { 1 }])?;
-    output.flush()?;
-    let mut plan: Option<Plan> = None;
-    let mut header = [0; 16];
-    while input.read(&mut header[..1])? != 0 {
+    let mut sessions = HashMap::new();
+    let mut initial = Some(vertices);
+    loop {
+        let (op, id) = if initial.is_some() {
+            (OPEN, first)
+        } else if first == 0 {
+            (STEP, 0)
+        } else {
+            let mut prefix = [0; 8];
+            if input.read(&mut prefix[..1])? == 0 {
+                break;
+            }
+            input.read_exact(&mut prefix[1..])?;
+            (word(&prefix, 0), word(&prefix, 1))
+        };
+        match op {
+            OPEN => {
+                if sessions.len() >= 2 || sessions.contains_key(&id) {
+                    return Err("Invalid session open".into());
+                }
+                let data = match initial.take() {
+                    Some(v) => v,
+                    None => candidates::read_geometry(&mut input)?,
+                };
+                let geometry = gpu.geometry(data, &sessions);
+                sessions.insert(
+                    id,
+                    Session {
+                        geometry,
+                        plan: None,
+                        labels: vec![],
+                    },
+                );
+                output.write_all(&[if rt { 2 } else { 1 }])?;
+                output.flush()?;
+                continue;
+            }
+            CLOSE => {
+                sessions.remove(&id).ok_or("Unknown session")?;
+                output.write_all(&[0])?;
+                output.flush()?;
+                continue;
+            }
+            STEP => {}
+            _ => return Err("Unknown resident command".into()),
+        }
+        let mut header = [0; 16];
+        if input.read(&mut header[..1])? == 0 {
+            break;
+        }
         input.read_exact(&mut header[1..])?;
         let len = word(&header, 0) as usize;
         let json = word(&header, 1) as usize;
@@ -844,19 +1040,42 @@ pub fn run(
             let mut data = vec![0; len];
             input.read_exact(&mut data)?;
             let graph = serde_json::from_slice::<Graph>(&data[..json])?;
-            if let Some(p) = &mut profile {
-                p.programs(&graph.programs, &graph.labels);
+            let data = &data[json..];
+            if let Some(offset) = graph.geometry {
+                let mut src = data.get(offset..).ok_or("Invalid geometry offset")?;
+                let updated = gpu.geometry(candidates::read_geometry(&mut src)?, &sessions);
+                sessions.get_mut(&id).ok_or("Missing session")?.geometry = updated;
             }
-            let old = plan.take().map(|p| p.resources).unwrap_or_default();
-            plan = Some(Plan::new(&mut gpu, graph, &data[json..], &old)?);
+            let session = sessions.get_mut(&id).ok_or("Missing session")?;
+            if let Some(p) = &mut profile {
+                if let Some(programs) = &graph.programs {
+                    p.programs(programs, &graph.labels);
+                    session.labels = p.labels.clone();
+                }
+            }
+            session.plan = Some(Plan::new(
+                &mut gpu,
+                session.geometry.as_deref(),
+                graph,
+                data,
+                session.plan.take(),
+            )?);
         }
-        plan.as_mut().ok_or("Missing WaveFront graph")?.step(
-            &gpu,
-            profile.as_mut(),
-            word(&header, 2),
-            word(&header, 3),
-            &mut output,
-        )?;
+        let session = sessions.get_mut(&id).ok_or("Unknown session")?;
+        if let Some(p) = &mut profile {
+            p.labels.clone_from(&session.labels);
+        }
+        session
+            .plan
+            .as_mut()
+            .ok_or("Missing WaveFront graph")?
+            .step(
+                &gpu,
+                profile.as_mut(),
+                word(&header, 2),
+                word(&header, 3),
+                &mut output,
+            )?;
     }
     Ok(())
 }

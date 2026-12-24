@@ -10,7 +10,7 @@ pub struct Profile {
     queries: wgpu::QuerySet,
     resolve: wgpu::Buffer,
     read: wgpu::Buffer,
-    labels: Vec<String>,
+    pub(super) labels: Vec<String>,
     order: Vec<usize>,
     totals: BTreeMap<String, f64>,
     file: std::fs::File,

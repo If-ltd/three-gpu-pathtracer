@@ -2,13 +2,22 @@
 
 ## Studio WaveFront worker
 
-ERP uses `auto --wavefront`. Three resolves the Studio WASM/TSL programs and
+ERP uses `auto --resident`. Three resolves the Studio WASM/TSL programs and
 bindings for the current camera. The worker compiles these WGSL programs and
 executes path initialization, logic, materials, primary and shadow traversal,
 adaptive classification, sample reduction and accumulation on one wgpu device.
 Software uses the Studio BVH and compact triangle buffers. Ray Query uses
 non-opaque geometry and replaces just the two BVH walks. Every candidate passes
 through the same Studio local triangle, side, opacity and shadow tests.
+
+Resident commands have a little-endian u32 operation and nonzero session ID.
+Open (1) sends a scene and returns the backend byte. Step (2) sends a batch
+and receives a frame. Close (3) returns one zero byte and frees session state.
+Two independent sessions can interleave batches. They share a device, compiled
+pipelines, a bounded sampled texture cache and matching acceleration structures.
+Within a session a graph can reference previous read-only resource slots, omit
+unchanged programs and supply updated world triangles at the geometry offset.
+The single-session `--wavefront` replay mode omits command headers.
 
 The scene handshake supplies world-space triangles with object and triangle
 IDs. Each request has four little-endian u32 fields (payload length, JSON
@@ -29,7 +38,7 @@ the first label. Timing excludes the browser, graph setup and denoising.
 Leave the variable unset for normal rendering.
 
 The `--candidates` protocol is retained for isolated traversal tests and
-adapter timing. Other capable adapters outside the Windows RTX and Apple M1/M2
+adapter timing. Other capable adapters outside the Windows RTX and Apple M-series (M1/M2 BVH, M3+ Ray Query when available)
 rules compare three timings per backend after warmup on 4096 centroid rays.
 Run `node --test native/candidates.test.js` after a release build.
 

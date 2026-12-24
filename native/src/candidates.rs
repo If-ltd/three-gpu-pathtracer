@@ -7,19 +7,13 @@ const STRIDE: usize = 16;
 pub fn run(backend: &str) -> Result<()> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
-    let mut header = [0; 4];
-    input.read_exact(&mut header)?;
-    let count = u32::from_le_bytes(header) as usize;
-    if !(1..=2_000_000).contains(&count) {
-        return Err("Invalid triangle count".into());
-    }
-    let mut vertices = vec![0; count * 3 * STRIDE];
-    input.read_exact(&mut vertices)?;
-    for vertex in vertices.chunks_exact(STRIDE) {
-        if (0..3).any(|i| !f32::from_bits(word(vertex, i)).is_finite()) {
-            return Err("Nonfinite position".into());
-        }
-    }
+    let resident = std::env::args().nth(2).as_deref() == Some("--resident");
+    let first = if resident {
+        wavefront::first_open(&mut input)?
+    } else {
+        0
+    };
+    let vertices = read_geometry(&mut input)?;
     let instance = wgpu::Instance::default();
     let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
@@ -60,8 +54,8 @@ pub fn run(backend: &str) -> Result<()> {
             measure(true)? < measure(false)?
         }
     };
-    if std::env::args().nth(2).as_deref() == Some("--wavefront") {
-        return wavefront::run(&adapter, vertices, rt, input, output);
+    if resident || std::env::args().nth(2).as_deref() == Some("--wavefront") {
+        return wavefront::run(&adapter, vertices, rt, first, input, output);
     }
     let mut engine = Engine::new(&adapter, vertices, rt)?;
     output.write_all(&[if rt { 2 } else { 1 }])?;
@@ -271,4 +265,21 @@ fn probe_rays(vertices: &[u8]) -> Vec<u8> {
         }
     }
     batch
+}
+
+pub(super) fn read_geometry(input: &mut impl Read) -> Result<Vec<u8>> {
+    let mut header = [0; 4];
+    input.read_exact(&mut header)?;
+    let count = u32::from_le_bytes(header) as usize;
+    if !(1..=2_000_000).contains(&count) {
+        return Err("Invalid triangle count".into());
+    }
+    let mut vertices = vec![0; count * 3 * STRIDE];
+    input.read_exact(&mut vertices)?;
+    for vertex in vertices.chunks_exact(STRIDE) {
+        if (0..3).any(|i| !f32::from_bits(word(vertex, i)).is_finite()) {
+            return Err("Nonfinite position".into());
+        }
+    }
+    Ok(vertices)
 }

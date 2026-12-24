@@ -104,7 +104,7 @@ async function readTexture( device, texture ) {
 
 }
 
-function record( tracer, cache, query ) {
+function record( tracer, cache, query, scene ) {
 
 	const backend = tracer.renderer.backend;
 	const resources = [], programs = [], commands = [], stages = [], uploads = [], labels = [];
@@ -117,6 +117,9 @@ function record( tracer, cache, query ) {
 	const scratch = new Set( [ tracer.rayDataStorage, tracer.rayQueue, tracer.shadowRayQueue,
 		tracer.rayIntersectionsStorage, tracer.shadowRayIntersectionsStorage, tracer.pixelQueue,
 		tracer.adaptiveRisk, tracer.adaptiveTargets, tracer.materialWorkQueue, tracer.sampleCountersStorage ] );
+	// Only scene attributes follow Three's version contract. Dispatch and
+	// accumulation buffers must start empty even when their identity is stable.
+	const attributes = new Set( Object.values( scene.storage ).map( node => node?.proxyNode?.value ) );
 	const ids = new Map();
 	const nextCache = new Map();
 	// Record the actual packed uniform locations. The active queue can be
@@ -152,7 +155,11 @@ function record( tracer, cache, query ) {
 			if ( ids.has( a ) ) return ids.get( a );
 			if ( query && b.name === 'StorageBuffer_bvh_nodes' ) return add( { kind: 'mesh' }, a );
 			const bytes = new Uint8Array( a.array.buffer, a.array.byteOffset, a.array.byteLength );
-			return add( { kind: 'storage', size: bytes.length }, a, scratch.has( a ) ? null : bytes );
+			const previous = cache.get( a );
+			const reuse = previous?.version === a.version && previous?.array === a.array ? previous.id : null;
+			const id = add( { kind: 'storage', size: bytes.length, reuse }, a, scratch.has( a ) || reuse !== null ? null : bytes );
+			if ( attributes.has( a ) ) nextCache.set( a, { id, version: a.version, array: a.array } );
+			return id;
 
 		}
 		const t = b.texture;
@@ -163,11 +170,12 @@ function record( tracer, cache, query ) {
 			const { format, width, height, depthOrArrayLayers: layers, mipLevelCount: levels, dimension } = gpu;
 			const storage = b.store === true;
 			const previous = cache.get( gpu );
-			const reuse = ! storage && previous?.version === t.version ? previous.id : null;
+			const revision = t === scene.textureAtlas.texture ? scene.textureAtlas.hashes : t.version;
+			const reuse = ! storage && previous && previous.revision === revision ? previous.id : null;
 			const id = add( { kind: 'texture', format, width, height, layers, levels, dimension,
 				array: t.isArrayTexture === true || t.isDataArrayTexture === true || ( dimension === '2d' && layers > 1 ), storage, reuse }, t,
 				storage || reuse !== null ? null : () => readTexture( backend.device, gpu ) );
-			nextCache.set( gpu, { id, version: t.version } );
+			if ( ! storage ) nextCache.set( gpu, { id, revision } );
 			return id;
 
 		}
@@ -231,7 +239,7 @@ function record( tracer, cache, query ) {
 
 }
 
-async function encode( plan, target, present ) {
+async function encode( plan, target, present, geometry ) {
 
 	let size = 0;
 	const chunks = plan ? await Promise.all( plan.uploads.map( ( { data } ) => typeof data === 'function' ? data() : data ) ) : [];
@@ -243,6 +251,13 @@ async function encode( plan, target, present ) {
 			size += chunks[ i ].length;
 
 		}
+
+	}
+	if ( geometry ) {
+
+		plan.graph.geometry = size;
+		chunks.push( geometry );
+		size += geometry.length;
 
 	}
 	const json = plan ? new TextEncoder().encode( JSON.stringify( plan.graph ) ) : new Uint8Array();
@@ -262,9 +277,12 @@ async function encode( plan, target, present ) {
 
 export class NativeTraversal {
 
-	constructor( worker ) {
+	constructor( worker, scene ) {
 
 		this.worker = worker;
+		this.scene = scene;
+		this.programs = [];
+		this.geometryDirty = false;
 		this.cache = new Map();
 		this.reset();
 
@@ -277,16 +295,38 @@ export class NativeTraversal {
 
 	}
 
+	updateGeometry( scene ) {
+
+		this.scene = scene;
+		this.geometryDirty = this.worker.backend === 'ray-query';
+		this.reset();
+
+	}
+
 	async step( tracer, target, present, lightingAt ) {
 
 		const generation = tracer._adaptiveGeneration;
-		const plan = this.limit === tracer.maxSamples ? null : record( tracer, this.cache, this.worker.backend === 'ray-query' );
+		const plan = this.limit === tracer.maxSamples ? null : record( tracer, this.cache, this.worker.backend === 'ray-query', this.scene );
 		// A paused denoiser can consume the already uploaded final planes.
 		if ( ! plan && target > 0 && ( this.counts.convergedMin ?? this.counts.min ) >= target ) return true;
-		const packet = await encode( plan, target, lightingAt ?? present );
+		const programs = plan?.graph.programs;
+		if ( programs && programs.length === this.programs.length && programs.every( ( code, i ) => this.programs[ i ] === code ) ) {
+
+			delete plan.graph.programs;
+
+		}
+		const geometry = this.geometryDirty ? packTraversalScene( this.scene ) : null;
+		if ( this.geometryDirty && ! geometry ) throw new Error( 'Invalid updated Ray Query geometry' );
+		const packet = await encode( plan, target, lightingAt ?? present, geometry );
 		const frame = await this.worker.render( packet );
-		if ( plan ) this.cache = plan.nextCache;
+		if ( plan ) {
+
+			this.cache = plan.nextCache;
+			this.programs = programs;
+
+		}
 		if ( generation !== tracer._adaptiveGeneration ) return false;
+		this.geometryDirty = false;
 		this.limit = tracer.maxSamples;
 		const [ min, max, lo, hi, pixels, convergedMin, adaptiveStage, activePixels ] = new Uint32Array( frame.buffer, frame.byteOffset, 8 );
 		this.counts = { min, max, avg: pixels ? ( hi * 4294967296 + lo ) / pixels : 0,

@@ -78,7 +78,7 @@ fn main() -> Result<()> {
     let backend = std::env::args().nth(1).unwrap_or_else(|| "auto".into());
     if matches!(
         std::env::args().nth(2).as_deref(),
-        Some("--candidates" | "--wavefront")
+        Some("--candidates" | "--wavefront" | "--resident")
     ) {
         return candidates::run(&backend);
     }
