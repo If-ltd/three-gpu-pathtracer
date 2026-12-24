@@ -57,3 +57,59 @@ test( 'a device without the Chromium extension fails before touching GPU resourc
 	await assert.rejects( renderWebGPU( { features: new Set() } ), /chromium-experimental-ray-query/ );
 
 } );
+
+test( 'resident software renderer resets accumulation and retains the scene between camera changes', async () => {
+
+	const { openNativeRenderer } = await import( './renderNative.js' );
+	const scene = new Scene();
+	scene.background = new Color( .1, .3, .5 );
+	scene.add( new Mesh( new BoxGeometry(), new MeshStandardMaterial( { emissive: new Color( 1, 0, 0 ) } ) ) );
+	const renderer = await openNativeRenderer( scene, camera, { ...options, backend: 'bvh', samples: 5 } );
+	try {
+
+		assert.equal( renderer.backend, 'bvh' );
+		const a = await renderer.render();
+		const view = camera.clone();
+		view.position.x = 5;
+		const b = await renderer.render( { view } );
+		assert.ok( a[ 576 ] >= 1 );
+		assert.ok( Math.abs( b[ 576 ] - .1 ) < 1e-5 );
+		assert.deepEqual( await renderer.render(), a );
+		await assert.rejects( renderer.render( { samples: 0 } ), /Invalid samples/ );
+
+	} finally {
+
+		renderer.close();
+
+	}
+	await assert.rejects( renderer.render(), /closed/ );
+
+} );
+
+test( 'opaque texture, HDR, multi-dispatch remainder and guide filter agree on supported backends', async t => {
+
+	const { fixture } = await import( './bench/scene.js' );
+	const { openNativeRenderer } = await import( './renderNative.js' );
+	const { scene, camera: view } = fixture( await import( 'three' ), 'product' );
+	const config = { width: 47, height: 47, samples: 7, bounces: 5 };
+	const renderer = await openNativeRenderer( scene, view, config );
+	try {
+
+		const actual = await renderer.render();
+		const reference = renderNative( scene, view, { ...config, backend: 'bvh' } );
+		assert.ok( actual.every( Number.isFinite ) && reference.every( Number.isFinite ) );
+		const error = actual.reduce( ( sum, value, i ) => sum + Math.abs( reference[ i ] - value ), 0 );
+		assert.ok( error / actual.length < .01 );
+		assert.ok( reference.every( ( v, i ) => i % 4 !== 3 || v === 1 ) );
+		const filtered = renderNative( scene, view, { ...config, backend: 'bvh', denoise: true } );
+		assert.ok( filtered.every( Number.isFinite ) );
+		assert.notDeepEqual( filtered, reference );
+		if ( renderer.backend === 'bvh' ) t.diagnostic( 'Ray Query unavailable, tested software auto selection.' );
+
+	} finally {
+
+		renderer.close();
+
+	}
+
+} );

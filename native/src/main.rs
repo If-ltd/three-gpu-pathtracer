@@ -2,70 +2,23 @@ use std::io::{self, Read, Write};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 use wgpu::{AccelerationStructureFlags, AccelerationStructureUpdateMode, BufferUsages};
 
-// The JS adapter sends the uniform block followed by non-indexed Vertex triples.
-const PARAM_BYTES: usize = 224;
-const VERTEX_BYTES: usize = 64;
-const SHADER: &str = concat!(
-    "enable wgpu_ray_query;\n",
-    include_str!("../../src/webgpu/ray-query/path-trace.wgsl")
-);
+mod bvh;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut params = [0; PARAM_BYTES];
-    io::stdin().read_exact(&mut params)?;
-    let mut vertices = Vec::new();
-    io::stdin().read_to_end(&mut vertices)?;
-    if vertices.is_empty() || !vertices.len().is_multiple_of(3 * VERTEX_BYTES) {
-        return Err("Expected complete triangles".into());
-    }
-    let [width, height, samples, bounces] =
-        [0, 4, 8, 12].map(|i| u32::from_le_bytes(params[i..i + 4].try_into().unwrap()));
-    if [width, height, samples, bounces].contains(&0) {
-        return Err("Dimensions, samples and bounces must be positive".into());
-    }
-    let instance = wgpu::Instance::default();
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        ..Default::default()
-    }))?;
-    let info = adapter.get_info();
-    let features = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
-    if !adapter.features().contains(features) {
-        return Err(format!(
-            "{} ({:?}) lacks EXPERIMENTAL_RAY_QUERY",
-            info.name, info.backend
-        )
-        .into());
-    }
-    let limits = wgpu::Limits::default().using_minimum_supported_acceleration_structure_values();
-    let max_buffer = u64::from(limits.max_storage_buffer_binding_size);
-    let pixels = u64::from(width) * u64::from(height);
-    if pixels > max_buffer / 16
-        || vertices.len() as u64 > max_buffer
-        || width.max(height).div_ceil(8) > limits.max_compute_workgroups_per_dimension
-    {
-        return Err("Frame or scene exceeds compute limits".into());
-    }
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_features: features,
-        required_limits: limits,
-        // SAFETY: This prototype opts into wgpu's experimental API for trusted local scenes.
-        experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
-        ..Default::default()
-    }))?;
-    let uniform = device.create_buffer_init(&BufferInitDescriptor {
-        label: Some("Camera and light"),
-        contents: &params,
-        usage: BufferUsages::UNIFORM,
-    });
-    let mesh = device.create_buffer_init(&BufferInitDescriptor {
-        label: Some("Triangle vertices"),
-        contents: &vertices,
-        usage: BufferUsages::STORAGE | BufferUsages::BLAS_INPUT,
-    });
+const PARAM_BYTES: usize = 256;
+const VERTEX_BYTES: usize = 80;
+const INTEGRATOR: &str = include_str!("../../src/webgpu/ray-query/path-trace.wgsl");
+const BVH: &str = include_str!("../../src/webgpu/ray-query/software-bvh.wgsl");
+const QUERY: &str = include_str!("../../src/webgpu/ray-query/ray-query.wgsl");
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn build_as(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    mesh: &wgpu::Buffer,
+) -> wgpu::Tlas {
     let geometry = wgpu::BlasTriangleGeometrySizeDescriptor {
         vertex_format: wgpu::VertexFormat::Float32x3,
-        vertex_count: (vertices.len() / VERTEX_BYTES) as u32,
+        vertex_count: (mesh.size() as usize / VERTEX_BYTES) as u32,
         index_format: None,
         index_count: None,
         flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
@@ -89,7 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_instances: 1,
     });
     tlas[0] = Some(wgpu::TlasInstance::from_blas_untransformed(&blas));
-    let mut encoder = device.create_command_encoder(&Default::default());
+
     encoder.build_acceleration_structures(
         Some(&wgpu::BlasBuildEntry {
             blas: &blas,
@@ -106,10 +59,136 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
         Some(&tlas),
     );
+    tlas
+}
+
+fn word(block: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes(block[i * 4..i * 4 + 4].try_into().unwrap())
+}
+
+fn main() -> Result<()> {
+    let backend = std::env::args().nth(1).unwrap_or_else(|| "auto".into());
+    let session = std::env::args().nth(2).as_deref() == Some("--session");
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    let mut params = [0; PARAM_BYTES];
+    input.read_exact(&mut params)?;
+    let [width, height, vcount, pcount] = [0, 1, 56, 57].map(|i| word(&params, i));
+    if width == 0
+        || height == 0
+        || width > 4096
+        || height > 4096
+        || vcount == 0
+        || vcount % 3 != 0
+        || vcount > 1_600_000
+        || pcount == 0
+        || pcount > 8_388_608
+    {
+        return Err("Invalid frame or scene dimensions".into());
+    }
+    let mut vertices = vec![0; vcount as usize * VERTEX_BYTES];
+    let mut texels = vec![0; pcount as usize * 16];
+    input.read_exact(&mut vertices)?;
+    input.read_exact(&mut texels)?;
+    for v in vertices.chunks_exact(VERTEX_BYTES) {
+        if (0..3).any(|i| !f32::from_bits(word(v, i)).is_finite()) {
+            return Err("Invalid vertex position".into());
+        }
+    }
+    if backend == "pack-bvh" {
+        let nodes = bvh::build(&mut vertices);
+        output.write_all(&vertices)?;
+        output.write_all(&nodes)?;
+        return Ok(());
+    }
+    let instance = wgpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))?;
+    let info = adapter.get_info();
+
+    let query = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+    let available = adapter.features().contains(query) && info.device_type != wgpu::DeviceType::Cpu;
+    let rt = match backend.as_str() {
+        "bvh" => false,
+        "auto" => available,
+        "ray-query" if available => true,
+        "ray-query" => return Err("Ray Query unavailable".into()),
+        _ => return Err("Invalid backend".into()),
+    };
+    let (features, limits) = if rt {
+        (
+            query,
+            wgpu::Limits::default().using_minimum_supported_acceleration_structure_values(),
+        )
+    } else {
+        (wgpu::Features::empty(), wgpu::Limits::default())
+    };
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels * 16 > u64::from(limits.max_storage_buffer_binding_size) {
+        return Err("Frame exceeds storage limit".into());
+    }
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: features,
+        required_limits: limits,
+        // SAFETY: This prototype opts into wgpu's experimental API for trusted local scenes.
+        experimental_features: if rt {
+            unsafe { wgpu::ExperimentalFeatures::enabled() }
+        } else {
+            wgpu::ExperimentalFeatures::disabled()
+        },
+        ..Default::default()
+    }))?;
+    let uniform = device.create_buffer_init(&BufferInitDescriptor {
+        label: Some("Camera and light"),
+        contents: &params,
+        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let tree = if rt {
+        None
+    } else {
+        Some(device.create_buffer_init(&BufferInitDescriptor {
+            label: Some("SAH BVH"),
+            contents: &bvh::build(&mut vertices),
+            usage: BufferUsages::STORAGE,
+        }))
+    };
+    let maps = device.create_buffer_init(&BufferInitDescriptor {
+        label: Some("Linear textures"),
+        contents: &texels,
+        usage: BufferUsages::STORAGE,
+    });
+    let mesh = device.create_buffer_init(&BufferInitDescriptor {
+        label: Some("Triangle vertices"),
+        contents: &vertices,
+        usage: if rt {
+            BufferUsages::STORAGE | BufferUsages::BLAS_INPUT
+        } else {
+            BufferUsages::STORAGE
+        },
+    });
+
+    drop(vertices);
+    drop(texels);
+    let tlas = rt.then(|| build_as(&device, &mut encoder, &mesh));
+    let mut code = if rt {
+        format!("enable wgpu_ray_query;\n{INTEGRATOR}\n{QUERY}")
+    } else {
+        format!("{INTEGRATOR}\n{BVH}")
+    };
+    let filter = word(&params, 63) != 0;
+    if filter {
+        if pixels * 32 > u64::from(device.limits().max_storage_buffer_binding_size) {
+            return Err("Guide buffer exceeds storage limit".into());
+        }
+        code.push_str(include_str!("denoise.wgsl"));
+    }
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("Path tracer"),
-        source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        source: wgpu::ShaderSource::Wgsl(code.into()),
     });
     if let Some(error) = pollster::block_on(scope.pop()) {
         for message in pollster::block_on(shader.get_compilation_info()).messages {
@@ -117,18 +196,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Err(error.into());
     }
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: None,
-        layout: None,
-        module: &shader,
-        entry_point: Some("main"),
-        compilation_options: Default::default(),
-        cache: None,
-    });
+    let pipeline = |entry| {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &shader,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            cache: None,
+        })
+    };
     let frame = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("Linear RGBA"),
         size: pixels * 16,
-        usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
@@ -137,52 +218,131 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: None,
-        layout: &pipeline.get_bind_group_layout(0),
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: tlas.as_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: uniform.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: mesh.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: frame.as_entire_binding(),
-            },
-        ],
-    });
-    {
-        let mut pass = encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
-    }
-    encoder.copy_buffer_to_buffer(&frame, 0, &readback, 0, frame.size());
-    queue.submit([encoder.finish()]);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    readback
-        .slice(..)
-        .map_async(wgpu::MapMode::Read, move |result| {
-            sender.send(result).unwrap()
+    let scene_binding = || match &tlas {
+        Some(astruct) => astruct.as_binding(),
+        None => tree.as_ref().unwrap().as_entire_binding(),
+    };
+    let run = |entry, resources: Vec<(u32, wgpu::BindingResource<'_>)>| {
+        let shader_pipeline = pipeline(entry);
+        let entries = resources
+            .into_iter()
+            .map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource })
+            .collect::<Vec<_>>();
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(entry),
+            layout: &shader_pipeline.get_bind_group_layout(0),
+            entries: &entries,
         });
+        (shader_pipeline, group)
+    };
+    let render = run(
+        "main",
+        vec![
+            (0, scene_binding()),
+            (1, uniform.as_entire_binding()),
+            (2, mesh.as_entire_binding()),
+            (3, frame.as_entire_binding()),
+            (4, maps.as_entire_binding()),
+        ],
+    );
+    let post = filter.then(|| {
+        let guides = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Normal, depth and albedo"),
+            size: pixels * 32,
+            usage: BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let filtered = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Filtered radiance"),
+            size: pixels * 16,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let guide = run(
+            "guide",
+            vec![
+                (0, scene_binding()),
+                (1, uniform.as_entire_binding()),
+                (2, mesh.as_entire_binding()),
+                (4, maps.as_entire_binding()),
+                (5, guides.as_entire_binding()),
+            ],
+        );
+        let denoise = run(
+            "denoise",
+            vec![
+                (1, uniform.as_entire_binding()),
+                (3, frame.as_entire_binding()),
+                (5, guides.as_entire_binding()),
+                (6, filtered.as_entire_binding()),
+            ],
+        );
+        (guide, denoise, filtered)
+    });
+
+    queue.submit([encoder.finish()]);
     device.poll(wgpu::PollType::wait_indefinitely())?;
-    receiver.recv()??;
-    io::stdout()
-        .lock()
-        .write_all(&readback.slice(..).get_mapped_range()?)?;
     eprintln!(
-        "{} / {:?} / Ray Query / {} triangles / {width}x{height} / {samples} spp / {bounces} bounces",
+        "{} / {:?} / {} / {} triangles / {width}x{height}",
         info.name,
         info.backend,
-        geometry.vertex_count / 3
+        if rt { "ray-query" } else { "bvh" },
+        vcount / 3
     );
+    if session {
+        output.write_all(&[if rt { 2 } else { 1 }])?;
+        output.flush()?;
+    }
+    let layout = params;
+    loop {
+        if session {
+            if input.read(&mut params[..1])? == 0 {
+                break;
+            }
+            input.read_exact(&mut params[1..])?;
+            if params[..8] != layout[..8] || params[224..240] != layout[224..240] {
+                return Err("Scene layout changed".into());
+            }
+        }
+        let samples = word(&params, 2);
+        if !(1..=4096).contains(&samples) || !(1..=32).contains(&word(&params, 3)) {
+            return Err("Invalid samples or depth".into());
+        }
+        queue.write_buffer(&uniform, 0, &params);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.clear_buffer(&frame, 0, None);
+        let mut dispatch = |(pipeline, group): &(wgpu::ComputePipeline, wgpu::BindGroup)| {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, group, &[]);
+            pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+        };
+        for _ in 0..samples.div_ceil(4) {
+            dispatch(&render);
+        }
+        let result = if let Some((guide, denoise, filtered)) = &post {
+            dispatch(guide);
+            dispatch(denoise);
+            filtered
+        } else {
+            &frame
+        };
+        encoder.copy_buffer_to_buffer(result, 0, &readback, 0, frame.size());
+        queue.submit([encoder.finish()]);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                sender.send(result).unwrap()
+            });
+        device.poll(wgpu::PollType::wait_indefinitely())?;
+        receiver.recv()??;
+        output.write_all(&readback.slice(..).get_mapped_range()?)?;
+        output.flush()?;
+        readback.unmap();
+        if !session {
+            break;
+        }
+    }
     Ok(())
 }

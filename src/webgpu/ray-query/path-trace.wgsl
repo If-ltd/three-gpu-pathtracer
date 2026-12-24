@@ -1,4 +1,4 @@
-// Both hosts prepend their own ray query enable directive.
+// The host selects one traversal module. Camera, transport and sampling stay identical.
 struct Params {
 	size: vec2u,
 	samples: u32,
@@ -10,6 +10,11 @@ struct Params {
 	lightU: vec4f,
 	lightV: vec4f,
 	radiance: vec4f,
+	layoutInfo: vec4u,
+	envIntensity: f32,
+	bgIntensity: f32,
+	seedOffset: u32,
+	padding: u32,
 }
 
 struct Vertex {
@@ -19,9 +24,13 @@ struct Vertex {
 	metalness: f32,
 	color: vec4f,
 	emission: vec4f,
+	uv: vec2f,
+	mapOffset: u32,
+	mapSize: u32,
 }
 
-@group(0) @binding(0) var tlas: acceleration_structure;
+struct Hit { kind: u32, primitive_index: u32, barycentrics: vec2f, t: f32, }
+@group(0) @binding(4) var<storage, read> texels: array<vec4f>;
 @group(0) @binding(1) var<uniform> params: Params;
 @group(0) @binding(2) var<storage, read> vertices: array<Vertex>;
 @group(0) @binding(3) var<storage, read_write> frame: array<vec4f>;
@@ -37,12 +46,24 @@ fn random() -> f32 {
 	return f32(((word >> 22u) ^ word) >> 8u) / 16777216.0;
 }
 
-fn trace(origin: vec3f, direction: vec3f, distance: f32) -> RayIntersection {
-	var query: ray_query;
-	rayQueryInitialize(&query, tlas, RayDesc(0u, 255u, 0.0, distance, origin, direction));
-	// All triangles are opaque. Traversal commits the closest hit without candidates.
-	_ = rayQueryProceed(&query);
-	return rayQueryGetCommittedIntersection(&query);
+fn texel(offset: u32, size: vec2i, pos: vec2i, wrap: bool) -> vec3f {
+	let p = clamp(pos, vec2i(0), size - 1);
+	let x = select(p.x, (pos.x + size.x) % size.x, wrap);
+	return texels[offset + u32(p.y * size.x + x)].rgb;
+}
+
+fn filtered(offset: u32, size: vec2i, uv: vec2f, wrap: bool) -> vec3f {
+	let p = saturate(uv) * vec2f(size) - 0.5;
+	let b = vec2i(floor(p));
+	let f = fract(p);
+	return mix(mix(texel(offset,size,b,wrap), texel(offset,size,b+vec2i(1,0),wrap),f.x),
+		mix(texel(offset,size,b+vec2i(0,1),wrap),texel(offset,size,b+vec2i(1,1),wrap),f.x),f.y);
+}
+
+fn environment(dir: vec3f, camera: bool) -> vec3f {
+	if (params.layoutInfo.z == 0u || (camera && params.background.w == 0.0)) { return params.background.rgb; }
+	let uv = vec2f(atan2(dir.z, dir.x) / (2.0*PI), asin(clamp(dir.y,-1.0,1.0)) / PI) + 0.5;
+	return filtered(1u,vec2i(params.layoutInfo.zw),uv,true) * select(params.envIntensity,params.bgIntensity,camera);
 }
 
 struct Surface {
@@ -120,10 +141,19 @@ fn directLight(s: Surface, origin: vec3f, face: vec3f) -> vec3f {
 	// RectAreaLight emits along local -Z. The cross product includes its area.
 	let projectedArea = dot(cross(u, v), l);
 	if (projectedArea <= 0.0 || dot(face, l) <= 0.0 || dot(s.n, l) <= 0.0) { return vec3f(0); }
-	if (trace(origin, l, dist - EPSILON).kind != 0u) { return vec3f(0); }
+	if (trace(origin, l, dist - EPSILON, true).kind != 0u) { return vec3f(0); }
 	let lightPdf = dist * dist / projectedArea;
 	let bsdf = evaluate(s, l);
 	return params.radiance.rgb * bsdf.rgb * (powerWeight(lightPdf, bsdf.a) / lightPdf);
+}
+
+fn baseColor(a: Vertex, b: Vertex, c: Vertex, bc: vec2f) -> vec3f {
+	var base = a.color.rgb;
+	if (a.mapOffset != 0u) {
+		let st = (1.0 - bc.x - bc.y) * a.uv + bc.x * b.uv + bc.y * c.uv;
+		base *= filtered(a.mapOffset, vec2i(i32(a.mapSize & 65535u), i32(a.mapSize >> 16u)), st, false);
+	}
+	return base;
 }
 
 fn path(pixel: vec2u) -> vec3f {
@@ -137,10 +167,10 @@ fn path(pixel: vec2u) -> vec3f {
 	var previousPdf = 0.0;
 	for (var depth = 0u; ; depth++) {
 		let dist = lightDistance(origin, direction);
-		let hit = trace(origin, direction, dist);
+		let hit = trace(origin, direction, dist, false);
 		if (hit.kind == 0u) {
 			if (dist == FAR) {
-				result += throughput * params.background.rgb;
+				result += throughput * environment(direction, depth == 0u);
 			} else {
 				var weight = 1.0;
 				if (depth > 0u) {
@@ -162,9 +192,10 @@ fn path(pixel: vec2u) -> vec3f {
 		let face = faceForward(outward, direction, outward);
 		let shadingNormal = normalize((1.0 - bc.x - bc.y) * a.normal + bc.x * b.normal + bc.y * c.normal);
 		let n = faceForward(shadingNormal, direction, outward);
+		let base = baseColor(a,b,c,bc);
 		let alpha = max(0.0025, a.roughness * a.roughness);
 		let surface = Surface(select(face, n, dot(n, direction) < 0.0), -direction,
-			a.color.rgb * (1.0 - a.metalness), mix(vec3f(0.04), a.color.rgb, a.metalness),
+			base * (1.0 - a.metalness), mix(vec3f(0.04), base, a.metalness),
 			alpha * alpha, mix(0.25, 1.0, a.metalness));
 
 		origin += direction * hit.t + face * EPSILON;
@@ -184,10 +215,18 @@ fn path(pixel: vec2u) -> vec3f {
 fn main(@builtin(global_invocation_id) id: vec3u) {
 	if (any(id.xy >= params.size)) { return; }
 	let index = id.y * params.size.x + id.x;
-	seed = index;
-	var sum = vec3f(0);
-	for (var i = 0u; i < params.samples; i++) {
+	// w stores the completed sample count until the final dispatch.
+	let previous = frame[index];
+	let start = u32(previous.w);
+	let end = min(start + 4u, params.samples);
+	var sum = previous.rgb;
+	for (var i = start; i < end; i++) {
+		seed = index ^ ((i + params.seedOffset) * 0x9e3779b9u);
 		sum += path(id.xy);
 	}
-	frame[index] = vec4f(sum / f32(params.samples), 1.0);
+	if (end == params.samples) {
+		frame[index] = vec4f(sum / f32(end), 1.0);
+	} else {
+		frame[index] = vec4f(sum, f32(end));
+	}
 }

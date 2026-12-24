@@ -1,70 +1,79 @@
-# Experimental Three.js Ray Query path tracer
+# Native wgpu offline renderer
 
-This standalone, single-frame experiment accepts Three.js scenes. Both entry points
-use the same [scene layout](../src/webgpu/ray-query/packScene.js) and
-[WGSL integrator](../src/webgpu/ray-query/path-trace.wgsl). It leaves
-`WebGPUPathTracer`, its wavefront queues and the software BVH unchanged.
+This experimental Three.js renderer runs complete paths on one native device.
+Rust owns acceleration structures, buffers, compute passes, accumulation and
+optional filtering. A Node session uploads one immutable scene, sends a small
+camera and sampling block for each view, and reads one linear RGBA32F frame.
+It does not exchange individual rays with the browser. The existing Studio
+and library renderers retain their own defaults.
 
-## Native wgpu
+## Run
 
-Run from the repository root with Node.js, Rust and a Metal or Vulkan adapter
-advertising [EXPERIMENTAL_RAY_QUERY](https://docs.rs/wgpu/31.0.1/wgpu/struct.Features.html#associatedconstant.EXPERIMENTAL_RAY_QUERY).
-Use trusted local scenes only. The Rust binary opts into experimental GPU APIs.
+From the fork root, install Node dependencies and build the release binary.
+The Node entry points use the release build, including during tests.
 
 ```sh
 npm ci --ignore-scripts
-cargo build --locked --manifest-path native/Cargo.toml
+cargo build --locked --release --manifest-path native/Cargo.toml
 node --test native/ray-query.test.js
 node native/example.js
 ```
 
-The example writes `ray-query.png` in the current directory. To render an existing
-scene from Node.js, use the synchronous offline entry point.
-
 ```js
-import { renderNative } from './native/renderNative.js';
+import { openNativeRenderer } from './native/renderNative.js';
 
-const pixels = renderNative( scene, camera, { width: 640, height: 480, samples: 32, bounces: 4 } );
+const renderer = await openNativeRenderer( scene, camera, {
+    width: 640, height: 480, samples: 32, bounces: 8,
+    backend: 'bvh', denoise: true, seed: 17,
+} );
+try {
+    const image = await renderer.render();
+    const second = await renderer.render( { view: secondCamera, samples: 96 } );
+} finally {
+    renderer.close();
+}
 ```
 
-The adapter launches one local process per frame. Rebuild after changing the shader
-or binary layout. The process reads a 224-byte uniform block and non-indexed
-64-byte vertices from stdin and returns linear RGBA float32 pixels on stdout.
+Use one call at a time. Match the camera aspect ratio to the frame. Reopen on
+geometry, material, light or resolution changes. The synchronous
+`renderNative(scene, camera, options)` convenience function starts a fresh
+process for every frame. Use it only for offline tasks.
 
-## Patched Chromium
+- `bvh` builds a 12-bin SAH tree on the CPU and traverses it in a GPU compute shader. It never requests Ray Query.
+- `ray-query` requires wgpu's experimental Ray Query on Metal or Vulkan. It builds a single opaque BLAS with an identity TLAS instance. This mode fails explicitly if unavailable.
+- `auto` selects Ray Query when advertised by a non-CPU adapter, otherwise BVH. This is capability selection. It does not identify fixed-function hardware or predict speed. On our M1 Pro use explicit `bvh` for the lower measured median.
 
-The browser adapter targets the [webgpu-ray-tracing patch](https://github.com/willwaltz/webgpu-ray-tracing/tree/84756927fcb9f66cc3abe6bf88acee1efcc02c5d)
-for Dawn's Vulkan backend. It requires that build, a trusted origin explicitly
-enabled for Ray Query and a dedicated browser profile. A native wgpu device
-does not enable this feature in the browser.
+The native executable is intended for trusted local input. A 256-byte little-endian
+uniform block precedes 80-byte world-space vertices and linear RGBA32F texels.
+Both backends use one integrator and four samples per dispatch, including a
+partial last dispatch. Each render resets accumulation and restarts the chosen
+sample sequence. An optional separate centre ray supplies depth, normals and
+albedo for a 5×5 cross-bilateral filter. The filter never feeds back into
+accumulation. Output remains linear and top-down.
 
-```js
-import { RAY_QUERY_FEATURE, renderWebGPU } from 'three-gpu-pathtracer/src/webgpu/ray-query/renderWebGPU.js';
+## Supported scenes
 
-const adapter = await navigator.gpu.requestAdapter();
-if ( ! adapter?.features.has( RAY_QUERY_FEATURE ) ) throw new Error( 'Ray Query unavailable' );
-const device = await adapter.requestDevice( { requiredFeatures: [ RAY_QUERY_FEATURE ] } );
-const pixels = await renderWebGPU( device, scene, camera, { width: 640, height: 480, samples: 8, bounces: 3 } );
+- Perspective pinhole camera, complete single-material meshes, two-sided opaque triangles and full shadow visibility. Bake enabled mesh transforms into the static scene. Material side and custom visibility rules are not reproduced.
+- Standard diffuse and GGX metal, roughness floor 0.05, emissive surfaces, UV0 base color with bilinear clamp sampling. Supply an RGBA DataTexture (8-bit, half or float). No transparency, normal maps, instancing, extended physical lobes or arbitrary custom shaders.
+- One rectangular emitter with MIS, constant background and optional unrotated equirectangular HDR DataTexture. Environment and emissive geometry are sampled by BSDF rays. Without an environment map, the background illuminates the scene.
+- Up to 1,600,000 expanded vertices, 8,388,608 total texels including a reserved white texel, 1–32 bounces and 1–4096 samples. Device storage limits also apply. Start with small images to keep GPU workloads bounded.
+- The separate `renderWebGPU` Ray Query adapter requires the experimental [Chromium Vulkan patch](https://github.com/willwaltz/webgpu-ray-tracing/tree/84756927fcb9f66cc3abe6bf88acee1efcc02c5d), both WGSL files and an explicitly enabled device. It is not part of the standard browser benchmark.
+
+## Reproduce the comparison
+
+See [M1 Pro measurements](bench/M1-PRO.md). From the fork root, with a sibling
+Moda Studio checkout containing its installed WebGPU packages, SDK WASM and
+Electron, run the following commands on macOS.
+
+```sh
+node native/bench/run.js
+node native/bench/build-web.cjs ../moda-studio
+../moda-studio/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron native/bench/electron.cjs
+node native/bench/report.js
 ```
 
-The caller owns the device. Serve the WGSL alongside the module or use a bundler
-that resolves `new URL( ..., import.meta.url )`. Both paths return a top-down,
-linear RGBA `Float32Array`. Match the camera aspect to the output dimensions.
-Keep frame sizes and sample counts small enough for a single compute dispatch.
-
-## Scope
-
-- Each frame bakes visible triangle meshes in world space into one opaque BLAS
-  and an identity TLAS instance. No software BVH is built on this path.
-- The pinhole camera uses the projection for ray direction. Near/far clipping,
-  depth of field and orthographic projection are outside this prototype.
-- Use a single opaque, untextured MeshStandardMaterial per mesh. Shading uses
-  interpolated normals, color, metalness, roughness and emission. Triangles are
-  two-sided and always cast shadows. All materials use a minimum roughness of
-  0.05. Instancing, texture maps, transparency and extended physical lobes are
-  outside the supported subset.
-- Lighting supports one rectangular area light, constant background radiance
-  and emissive meshes. The integrator combines diffuse and GGX sampling with
-  area light sampling using multiple importance sampling. Emissive meshes and
-  the background are sampled by BSDF rays. The bounce limit counts surface
-  interactions. Output has no denoising or tone mapping.
+The native run also emits the exact packed tree and reordered mesh used by
+the standard WebGPU control. The isolated Electron harness runs a local page
+without ERP preload, authentication or a server. Results are written under
+`native/target/bench`. The report compares unquantized display RGB using the
+same Reinhard and sRGB transforms and exports PNGs plus raw timings and errors.

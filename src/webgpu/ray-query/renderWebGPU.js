@@ -12,12 +12,15 @@ export async function renderWebGPU( device, scene, camera, options ) {
 
 	}
 
-	const { params, vertices } = packScene( scene, camera, options );
+	if ( options.denoise ) throw new Error( 'The guided filter is native only.' );
+	const { params, vertices, texels } = packScene( scene, camera, options );
 	const { width, height } = options;
 	const response = await fetch( new URL( './path-trace.wgsl', import.meta.url ) );
 	if ( ! response.ok ) throw new Error( 'Failed to load path-trace.wgsl: ' + response.status );
 
-	const code = 'enable chromium_experimental_ray_query;\n' + await response.text();
+	const traversal = await fetch( new URL( './ray-query.wgsl', import.meta.url ) );
+	if ( ! traversal.ok ) throw new Error( 'Failed to load ray-query.wgsl: ' + traversal.status );
+	const code = 'enable chromium_experimental_ray_query;\n' + await response.text() + '\n' + await traversal.text();
 	const module = device.createShaderModule( { code } );
 	const pipeline = await device.createComputePipelineAsync( { layout: 'auto', compute: { module, entryPoint: 'main' } } );
 
@@ -42,6 +45,7 @@ export async function renderWebGPU( device, scene, camera, options ) {
 
 		const { STORAGE, UNIFORM, ACCELERATION_STRUCTURE_INPUT, COPY_SRC, COPY_DST, MAP_READ } = GPUBufferUsage;
 		const uniform = upload( params, UNIFORM );
+		const maps = upload( texels, STORAGE );
 		const mesh = upload( vertices, STORAGE | ACCELERATION_STRUCTURE_INPUT );
 		const size = width * height * 16;
 		const frame = keep( device.createBuffer( { size, usage: STORAGE | COPY_SRC } ) );
@@ -72,6 +76,7 @@ export async function renderWebGPU( device, scene, camera, options ) {
 				{ binding: 1, resource: { buffer: uniform } },
 				{ binding: 2, resource: { buffer: mesh } },
 				{ binding: 3, resource: { buffer: frame } },
+				{ binding: 4, resource: { buffer: maps } },
 			],
 		} );
 
@@ -81,11 +86,16 @@ export async function renderWebGPU( device, scene, camera, options ) {
 			geometries: [ { vertexBuffer: mesh, vertexStride: VERTEX_BYTES, vertexCount, primitiveCount } ],
 		} );
 		encoder.buildAccelerationStructure( { destination: tlas, instanceCount: 1 } );
-		const pass = encoder.beginComputePass();
-		pass.setPipeline( pipeline );
-		pass.setBindGroup( 0, group );
-		pass.dispatchWorkgroups( Math.ceil( width / 8 ), Math.ceil( height / 8 ) );
-		pass.end();
+		for ( let i = 0; i < ( options.samples ?? 8 ); i += 4 ) {
+
+			const pass = encoder.beginComputePass();
+			pass.setPipeline( pipeline );
+			pass.setBindGroup( 0, group );
+			pass.dispatchWorkgroups( Math.ceil( width / 8 ), Math.ceil( height / 8 ) );
+			pass.end();
+
+		}
+
 		encoder.copyBufferToBuffer( frame, 0, readback, 0, size );
 		device.queue.submit( [ encoder.finish() ] );
 
