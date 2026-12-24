@@ -1,10 +1,27 @@
 # Native wgpu offline renderer
 
+## Studio intersection worker
+
+Studio uses `auto --candidates` with the WaveFront integrator. The native worker
+receives world triangles once, then batches of continuation and shadow rays.
+Both native backends return linked candidate lists keyed by Studio transform
+slot and triangle ID. Vulkan uses a non-opaque BLAS and enumerates intersections
+without committing a nearest hit. Studio applies its existing local triangle,
+visibility, side, texture and alpha tests before selecting a surface or blocker.
+Its material logic, sampling, lighting, diffuse output and denoiser run unchanged.
+A full pool fails the request rather than dropping layers. Readback, pipe transfer
+and upload on each batch can outweigh traversal savings. Scenes are immutable
+until disposal. Other capable adapters outside the Windows RTX and Apple M1/M2
+rules compare three timings per backend after warmup on 4096 centroid rays.
+Run `node --test native/candidates.test.js` after a release build.
+
+## Standalone offline renderer
+
 This experimental Three.js renderer runs complete paths on one native device.
 Rust owns acceleration structures, buffers, compute passes, accumulation and
 optional filtering. A Node session uploads one immutable scene, sends a small
 camera and sampling block for each view, and reads one linear RGBA32F frame.
-It does not exchange individual rays with the browser. Studio's ERP preload uses the session protocol for compatible scenes.
+The standalone protocol and shader are separate from the ERP intersection worker.
 Standard browsers retain the Studio WebGPU pipeline.
 
 ## Run

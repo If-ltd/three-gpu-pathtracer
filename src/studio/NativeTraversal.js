@@ -15,7 +15,7 @@ export function packTraversalScene( data ) {
 	let count = 0;
 	function walk( node, object ) {
 
-		const x = tree[ node * 16 + 12 ], y = tree[ node * 16 + 13 ];
+		const y = tree[ node * 16 + 12 ], x = tree[ node * 16 + 13 ];
 		if ( ( x >>> 16 ) === 0 ) {
 
 			walk( node + 1, object );
@@ -72,9 +72,9 @@ export function candidateRaycast( options, hits, shadow, opacity, shadowFlag ) {
 	const { resultStruct, transformShapeFn, intersectRangeFn, transformResultFn, resetShapeFn } = options;
 	const fn = wgslTagFn`
 		fn filterCandidates( ray: ${ rayStruct }, result: ptr<function, ${ resultStruct }>, index: u32 ) -> bool {
-			${ shadowFlag } = ${ shadow };
+			${ shadowFlag } = ${ String( shadow ) };
 			let words = &${ hits };
-			var link = words[ 2u + index + select( 0u, words[ 1 ], ${ shadow } ) ];
+			var link = words[ 2u + index + select( 0u, words[ 1 ], ${ String( shadow ) } ) ];
 			while ( link != 0u ) {
 				let object = words[ link + 3u ];
 				let triangle = words[ link + 4u ];
@@ -83,7 +83,7 @@ export function candidateRaycast( options, hits, shadow, opacity, shadowFlag ) {
 				${ transformShapeFn }( &local, object );
 				if ( ${ opacity } != 0.0 && ${ intersectRangeFn }( local, triangle, 1u, result ) ) {
 					${ transformResultFn }( result, object );
-					if ( ${ shadow } ) { return true; }
+					if ( ${ String( shadow ) } ) { return true; }
 				}
 				${ resetShapeFn }( object );
 			}
