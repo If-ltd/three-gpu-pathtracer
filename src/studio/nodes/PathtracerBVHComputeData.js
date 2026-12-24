@@ -256,8 +256,10 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 						let c = triangle.c;
 
 						var triResult = ${ intersectRayTriangle }( ray, a, b, c, 0.0 );
+						if ( ! triResult.didHit ) { continue; }
+
 						triResult.dist *= ${ scratchRayScalar };
-						if ( triResult.didHit && ( ray.maxDist <= 0.0 || triResult.dist < ray.maxDist ) && ( ! result.didHit || triResult.dist < result.dist ) ) {
+						if ( ( ray.maxDist <= 0.0 || triResult.dist < ray.maxDist ) && ( ! result.didHit || triResult.dist < result.dist ) ) {
 
 							let i0 = triangle.i0;
 							let i1 = triangle.i1;
