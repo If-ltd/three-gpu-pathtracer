@@ -368,7 +368,7 @@ export class NativeTraversal {
 		const bytes = width * height * 16;
 		const compact = lightingAt !== undefined && tracer.captureDiffuse && frame.length < 32 + 2 * bytes;
 		let offset = 32;
-		if ( this.filter && ( compact || target === this.filter.graph.samples ) ) {
+		if ( this.filter && ( compact || ! tracer.captureDiffuse || target === this.filter.graph.samples ) ) {
 
 			const header = new DataView( frame.buffer, frame.byteOffset, frame.length );
 			if ( header.getUint32( offset ) !== 0x4f49444e ) throw new Error( 'Missing native OIDN output' );

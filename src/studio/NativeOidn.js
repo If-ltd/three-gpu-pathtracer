@@ -70,7 +70,7 @@ export async function recordOidn( device, guide, createNetwork, preview ) {
 				setBindGroup( index, bindings ) { groups[ index ] = bindings; },
 				dispatchWorkgroups( x, y, z = 1 ) {
 
-					// Studio's Metal kernel assigns four pixels and one output
+					// Studio's spatial kernel assigns four pixels and one output
 					// block to each lane. Both convolutions preserve spatial dimensions.
 					if ( current.blocks ) {
 
@@ -91,7 +91,7 @@ export async function recordOidn( device, guide, createNetwork, preview ) {
 		finish() {},
 	};
 	const recorder = {
-		adapterInfo: device.adapterInfo, limits: device.limits, features: device.features,
+		limits: device.limits, features: device.features,
 		queue: {
 			submit() {},
 			async onSubmittedWorkDone() {},

@@ -927,10 +927,9 @@ impl Plan {
             {
                 continue;
             }
-            let filtered = self
-                .filter
-                .as_ref()
-                .is_some_and(|f| compact || (count >= target && target == f.samples));
+            let filtered = self.filter.as_ref().is_some_and(|f| {
+                compact || (count >= target && (self.planes.len() == 1 || target == f.samples))
+            });
             let extra = if filtered { 16 } else { 0 };
             output.write_all(&(STATS as u32 + bytes + extra).to_le_bytes())?;
             output.write_all(&stats)?;
