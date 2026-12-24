@@ -41,10 +41,16 @@ export function packTraversalScene( data ) {
 	const output = new Float32Array( packet.buffer );
 	const matrices = new Float32Array( placements.buffer, placements.byteOffset, placements.length );
 	const matrix = new Matrix4(), point = new Vector3();
-	let offset = 1;
+	let offset = 1, currentObject = null;
 	for ( const { object, start, length } of ranges ) {
 
-		matrix.fromArray( matrices, object * data.structs.transform.getLength() );
+		if ( currentObject !== object ) {
+
+			matrix.fromArray( matrices, object * data.structs.transform.getLength() );
+			currentObject = object;
+
+		}
+
 		for ( let i = start; i < start + length; i ++ ) {
 
 			for ( let j = 0; j < 12; j += 4 ) {
@@ -52,6 +58,7 @@ export function packTraversalScene( data ) {
 				point.fromArray( positions, i * 12 + j ).applyMatrix4( matrix ).toArray( output, offset + j );
 
 			}
+
 			packet[ offset + 3 ] = object;
 			packet[ offset + 7 ] = i;
 			offset += 12;
@@ -59,6 +66,7 @@ export function packTraversalScene( data ) {
 		}
 
 	}
+
 	return new Uint8Array( packet.buffer );
 
 }
@@ -84,29 +92,68 @@ function textureUpload( device, texture ) {
 		size += bytesPerRow * height * layers;
 
 	}
-	// Map straight into the outgoing packet without a second full texture copy.
-	return { length: size, async copyTo( packet, start ) {
 
-		const encoder = device.createCommandEncoder();
-		const buffer = device.createBuffer( { size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ } );
-		try {
+	return { length: size, device, texture, levels };
 
-			for ( const { mipLevel, width, height, layers, bytesPerRow, offset } of levels ) {
+}
 
-				encoder.copyTextureToBuffer( { texture, mipLevel }, { buffer, bytesPerRow, offset, rowsPerImage: height }, [ width, height, layers ] );
+// All scene and guide textures belong to the renderer device. Submit their
+// copies together and map once per staging buffer, respecting maxBufferSize.
+async function copyTextures( uploads, packet, start ) {
 
-			}
-			device.queue.submit( [ encoder.finish() ] );
-			await buffer.mapAsync( GPUMapMode.READ );
-			packet.set( new Uint8Array( buffer.getMappedRange() ), start );
+	const textures = uploads.filter( entry => entry.data.texture );
+	if ( ! textures.length ) return;
+	const { device } = textures[ 0 ].data;
+	const encoder = device.createCommandEncoder();
+	const batches = [];
+	let batch;
+	for ( const { descriptor, data } of textures ) {
 
-		} finally {
+		if ( ! batch || batch.size + data.length > device.limits.maxBufferSize ) {
 
-			buffer.destroy();
+			batch = { size: 0, copies: [] };
+			batches.push( batch );
 
 		}
 
-	} };
+		batch.copies.push( { data, src: batch.size, dst: start + descriptor.offset } );
+		batch.size += data.length;
+
+	}
+
+	try {
+
+		for ( const item of batches ) {
+
+			const buffer = device.createBuffer( { size: item.size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ } );
+			item.buffer = buffer;
+			for ( const { data, src } of item.copies ) {
+
+				for ( const { mipLevel, width, height, layers, bytesPerRow, offset } of data.levels ) {
+
+					encoder.copyTextureToBuffer( { texture: data.texture, mipLevel },
+						{ buffer, bytesPerRow, offset: src + offset, rowsPerImage: height }, [ width, height, layers ] );
+
+				}
+
+			}
+
+		}
+
+		device.queue.submit( [ encoder.finish() ] );
+		await Promise.all( batches.map( async ( { buffer, copies } ) => {
+
+			await buffer.mapAsync( GPUMapMode.READ );
+			const mapped = buffer.getMappedRange();
+			for ( const { data, src, dst } of copies ) packet.set( new Uint8Array( mapped, src, data.length ), dst );
+
+		} ) );
+
+	} finally {
+
+		for ( const item of batches ) item.buffer?.destroy();
+
+	}
 
 }
 
@@ -266,19 +313,14 @@ async function encode( plan, target, present, geometry ) {
 	new Uint32Array( packet.buffer, 0, 4 ).set( [ packet.length - 16, json.length, target, Number( present ) ] );
 	packet.set( json, 16 );
 	const start = 16 + json.length;
-	const reads = [];
+	const reads = copyTextures( uploads, packet, start );
 	for ( const { descriptor, data } of uploads ) {
 
-		if ( data.copyTo ) reads.push( data.copyTo( packet, start + descriptor.offset ) );
-
-	}
-	for ( const { descriptor, data } of uploads ) {
-
-		if ( ! data.copyTo ) packet.set( data, start + descriptor.offset );
+		if ( ! data.texture ) packet.set( data, start + descriptor.offset );
 
 	}
 	if ( geometry ) packet.set( geometry, start + plan.graph.geometry );
-	await Promise.all( reads );
+	await reads;
 	return packet;
 
 }
