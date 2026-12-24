@@ -91,7 +91,7 @@ export async function recordOidn( device, guide, createNetwork, preview ) {
 		finish() {},
 	};
 	const recorder = {
-		limits: device.limits, features: device.features,
+		adapterInfo: device.adapterInfo, limits: device.limits, features: device.features,
 		queue: {
 			submit() {},
 			async onSubmittedWorkDone() {},
