@@ -118,7 +118,7 @@ export async function recordOidn( device, guide, createNetwork, preview ) {
 				dispatchWorkgroups( x, y, z = 1 ) {
 
 					// Studio's spatial kernel assigns four pixels and one output
-					// block to each lane. Both convolutions preserve spatial dimensions.
+					// block group per lane. Apple groups two blocks per lane.
 					if ( current.spatial ) {
 
 						const [ width, height ] = groups[ 0 ].at( - 1 ).dimensions();

@@ -189,7 +189,8 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 
 			// Three has resolved the exact WGSL and layout. Let Metal compile it
 			// while the renderer prepares auxiliary textures and the OIDN graph.
-			const programs = results.map( result => this.renderer._pipelines.get( result.value ).pipeline.computeProgram.code );
+			const nodes = results.flatMap( result => result.value );
+			const programs = nodes.map( node => this.renderer._pipelines.get( node ).pipeline.computeProgram.code );
 			this.nativeTraversal.precompile( [ ...new Set( programs ) ] );
 
 		}
