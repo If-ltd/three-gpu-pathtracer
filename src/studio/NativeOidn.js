@@ -13,14 +13,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         + textureLoad(src,vec2u(p.x,q.y),0) + textureLoad(src,vec2u(q.x,p.y),0)));
 }`;
 
-function outputShader( preview ) {
+function outputShader( preview, packed ) {
 
 	// Match OIDNDenoiser's rgba16float output. Only the transient preview
 	// resamples RGB; its silhouette uses the full resolution path alpha.
 	return /* wgsl */`
 @group(0) @binding(0) var raw: texture_2d<f32>;
 @group(0) @binding(1) var<storage,read> image: array<vec4f>;
-@group(0) @binding(2) var<storage,read_write> dst: array<${ preview ? 'vec2u' : 'vec4f' }>;
+@group(0) @binding(2) var<storage,read_write> dst: array<${ packed ? 'vec2u' : 'vec4f' }>;
 @compute @workgroup_size(8,8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
     let size = textureDimensions(raw);
@@ -35,8 +35,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let a = mix(image[p.y*dims.x+p.x], image[p.y*dims.x+q.x], f.x);
     let b = mix(image[q.y*dims.x+p.x], image[q.y*dims.x+q.x], f.x);
     let color = vec4f(mix(a,b,f.y).rgb,textureLoad(raw,id.xy,0).a);
-    dst[i] = vec2u(pack2x16float(color.xy),pack2x16float(color.zw));` : `
-    let color = image[i];
+    ` : `
+    let color = image[i];` }
+    ${ packed ? `dst[i] = vec2u(pack2x16float(color.xy),pack2x16float(color.zw));` : `
     dst[i] = vec4f(unpack2x16float(pack2x16float(color.xy)),unpack2x16float(pack2x16float(color.zw)));` }
 }`;
 
@@ -208,8 +209,8 @@ export async function recordOidn( device, guide, createNetwork, preview ) {
 			denoiseAlpha: false, wholeImage: false, scheduling: 'event-loop',
 			done: resolve, error: reject,
 		} ) );
-		const output = add( { kind: 'storage', size: width * height * ( small ? 8 : 16 ) } );
-		commands.push( { program: program( outputShader( small ) ), groups: [ [ 0, result.data.id(), output ] ], grid: grid( width, height ) } );
+		const output = add( { kind: 'storage', size: width * height * ( preview ? 8 : 16 ) } );
+		commands.push( { program: program( outputShader( small, preview ) ), groups: [ [ 0, result.data.id(), output ] ], grid: grid( width, height ) } );
 		return { start, end: commands.length, output };
 
 	}
@@ -218,7 +219,7 @@ export async function recordOidn( device, guide, createNetwork, preview ) {
 		const early = preview ? await record( true ) : undefined;
 		const final = await record( false );
 		const packed = early ? shareScratch( resources, commands, uploads, early, final ) : resources;
-		return { graph: { resources: packed, programs, commands, early, final }, uploads };
+		return { graph: { packed: preview, resources: packed, programs, commands, early, final }, uploads };
 
 	} finally {
 

@@ -292,8 +292,19 @@ export class NativeTraversal {
 	reset() {
 
 		this.limit = null;
+		this.pixels = null;
 		this.filterMs = 0;
 		this.counts = { min: 0, max: 0, avg: 0 };
+
+	}
+
+	precompile( sources ) {
+
+		if ( this.warmup || this.programs.length ) return;
+		const packet = encode( { graph: sources, uploads: [] }, 0, 0xffffffff ).then( bytes => this.worker.render( bytes ) );
+		// A cancelled capture can be disposed before step. Retain the outcome
+		// so that a live capture observes the original compilation failure.
+		this.warmup = Promise.allSettled( [ packet ] );
 
 	}
 
@@ -357,6 +368,14 @@ export class NativeTraversal {
 
 		}
 		const packet = await encode( plan, target, lightingAt ?? ( ! this.filter && present ), geometry );
+		if ( this.warmup ) {
+
+			const [ result ] = await this.warmup;
+			this.warmup = null;
+			if ( result.status === 'rejected' ) throw result.reason;
+			if ( result.value.length !== 32 ) throw new Error( 'Invalid Metal warm-up response' );
+
+		}
 		const frame = await this.worker.render( packet );
 		if ( plan ) {
 
@@ -378,10 +397,13 @@ export class NativeTraversal {
 		const bytes = width * height * 16;
 		const compact = lightingAt !== undefined && tracer.captureDiffuse && frame.length < 32 + 2 * bytes;
 		let offset = 32;
+		let packed = false;
 		if ( this.filter && ( compact || ! tracer.captureDiffuse || target === this.filter.graph.samples ) ) {
 
 			const header = new DataView( frame.buffer, frame.byteOffset, frame.length );
-			if ( header.getUint32( offset ) !== 0x4f49444e ) throw new Error( 'Missing native OIDN output' );
+			const tag = header.getUint32( offset );
+			packed = tag === 0x4f494448; // OIDH: two final half-float planes
+			if ( ! packed && tag !== 0x4f49444e ) throw new Error( 'Missing native OIDN output' );
 			this.filterMs += header.getFloat32( offset + 4, true );
 			if ( header.getUint32( offset + 8, true ) !== width || header.getUint32( offset + 12, true ) !== height ) {
 
@@ -389,6 +411,26 @@ export class NativeTraversal {
 
 			}
 			offset += 16;
+
+		}
+		if ( packed ) {
+
+			if ( ! tracer.captureDiffuse || frame.length !== offset + bytes || target !== this.filter.graph.samples ) {
+
+				throw new Error( 'Invalid packed OIDN frame' );
+
+			}
+			// The network already rounds the final result to binary16. Expand once
+			// for the renderer and reuse these exact values for the lighting cache.
+			const pixels = new Float32Array( new Float16Array( frame.buffer, frame.byteOffset + offset, bytes / 2 ) );
+			this.pixels = { base: pixels.subarray( 0, bytes / 4 ), irradiance: pixels.subarray( bytes / 4 ) };
+			for ( const [ i, plane ] of planes.entries() ) {
+
+				backend.device.queue.writeTexture( { texture: backend.get( plane ).texture }, pixels,
+					{ offset: i * bytes, bytesPerRow: width * 16 }, [ width, height ] );
+
+			}
+			return true;
 
 		}
 		if ( lightingAt !== undefined && tracer.captureDiffuse && frame.length === offset + bytes ) {

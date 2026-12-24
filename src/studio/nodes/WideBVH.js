@@ -5,13 +5,16 @@ import { pipelineWgslTagFn } from 'three-mesh-bvh/webgpu';
 const nodeStruct = new StructTypeNode( {
 	lx: 'vec4f', ly: 'vec4f', lz: 'vec4f',
 	hx: 'vec4f', hy: 'vec4f', hz: 'vec4f',
-	refs: 'vec4u', axes: 'uint', pad0: 'uint', pad1: 'uint', pad2: 'uint',
+	refs: 'vec4u',
 }, 'WideNode' );
 
-const NODE_WORDS = 32;
+// Six full precision bounds vectors plus four references (112 bytes).
+// Each reference carries two axis bits, a leaf tag, seven count bits
+// and a 22-bit offset. The input binary tree still has 24-bit slots.
+const NODE_WORDS = 28;
 const STACK_DEPTH = 60;
-const LEAF = 0x80000000;
-const OFFSET_MASK = 0xffffff;
+const LEAF = 0x20000000;
+const OFFSET_MASK = 0x3fffff;
 
 // Collapse two binary levels without reordering the children. Each wide node
 // carries the three split axes so either ray direction visits ties in exactly
@@ -43,10 +46,10 @@ export function packWideNodes( tree ) {
 
 			// A TLAS leaf stores a transform slot and an internal cluster root.
 			// A BLAS leaf stores a triangle count and first triangle instead.
-			const count = top ? x & OFFSET_MASK : x & 0xffff;
+			const count = top ? x & 0xffffff : x & 0xffff;
 			const offset = top ? visit( y, false, depth ) : y;
 			if ( offset === null || offset > OFFSET_MASK || count > 127 ) return null;
-			return ( LEAF | count << 24 | offset ) >>> 0;
+			return ( LEAF | count << 22 | offset ) >>> 0;
 
 		}
 
@@ -56,7 +59,6 @@ export function packWideNodes( tree ) {
 		const left = node + 1, right = node + y;
 		const axes = [ tree[ left * 16 + 13 ], tree[ right * 16 + 13 ] ];
 		const pending = 1 + Number( ! ( axes[ 0 ] >>> 16 ) ) + Number( ! ( axes[ 1 ] >>> 16 ) );
-		let order = x;
 		for ( let side = 0; side < 2; side ++ ) {
 
 			const child = side ? right : left;
@@ -67,7 +69,6 @@ export function packWideNodes( tree ) {
 
 			} else {
 
-				order |= axis << ( 2 + 2 * side );
 				const q = child * 16;
 				if ( ! lane( base, side * 2, q, child + 1, top, depth + pending ) ||
 					! lane( base, side * 2 + 1, q + 6, child + tree[ q + 12 ], top, depth + pending ) ) return null;
@@ -75,7 +76,12 @@ export function packWideNodes( tree ) {
 			}
 
 		}
-		words[ base + 28 ] = order;
+		words[ base + 24 ] |= x << 30;
+		for ( let side = 0; side < 2; side ++ ) {
+
+			if ( ! ( axes[ side ] >>> 16 ) ) words[ base + 25 + side ] |= axes[ side ] << 30;
+
+		}
 		return base / NODE_WORDS;
 
 	}
@@ -140,9 +146,9 @@ export function wideRaycast( buffers, scalar, opacity, options ) {
 				if (pointer < 0) { break; }
 				let id = stack[pointer];
 				pointer--;
-				if ((id & 0x80000000u) != 0u) {
-					let count = (id >> 24u) & 127u;
-					let offset = id & 0x00ffffffu;
+				if ((id & 0x20000000u) != 0u) {
+					let count = (id >> 22u) & 127u;
+					let offset = id & 0x003fffffu;
 					if (resume == -2) {
 						objectIndex = count;
 						if (${ buffers.transforms }[objectIndex].visible != 0u) {
@@ -176,11 +182,11 @@ export function wideRaycast( buffers, scalar, opacity, options ) {
 					let reject = (far < dist) | vec4<bool>(${ opacity } == 0.0)
 						| (vec4<bool>(ray.maxDist > 0.0) & (world >= vec4f(ray.maxDist)))
 						| (vec4<bool>(result.didHit) & (world >= vec4f(result.dist)));
-					let hits = select(n.refs, vec4u(0), reject);
+					let hits = select(n.refs & vec4u(0x3fffffffu), vec4u(0), reject);
 					let signOrder = ray.direction >= vec3f(0);
-					let l = select(hits.yx, hits.xy, signOrder[(n.axes >> 2u) & 3u]);
-					let r = select(hits.wz, hits.zw, signOrder[(n.axes >> 4u) & 3u]);
-					let c = select(vec4u(r,l), vec4u(l,r), signOrder[n.axes & 3u]);
+					let l = select(hits.yx, hits.xy, signOrder[n.refs.y >> 30u]);
+					let r = select(hits.wz, hits.zw, signOrder[n.refs.z >> 30u]);
+					let c = select(vec4u(r,l), vec4u(l,r), signOrder[n.refs.x >> 30u]);
 					if (c.w != 0u) { pointer++; stack[pointer] = c.w; }
 					if (c.z != 0u) { pointer++; stack[pointer] = c.z; }
 					if (c.y != 0u) { pointer++; stack[pointer] = c.y; }
@@ -189,7 +195,7 @@ export function wideRaycast( buffers, scalar, opacity, options ) {
 			}
 			return hit;
 		}
-	`;
+`;
 	cast.outputType = resultStruct;
 	cast.functionName = name;
 	return cast;

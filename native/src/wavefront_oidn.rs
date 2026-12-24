@@ -11,6 +11,8 @@ pub(super) struct View {
 pub(super) struct FilterGraph {
     #[serde(flatten)]
     view: View,
+    #[serde(default)]
+    packed: bool,
     resources: Vec<Resource>,
     programs: Vec<String>,
     commands: Vec<Command>,
@@ -28,6 +30,7 @@ struct Range {
 
 pub(super) struct Filter {
     pub(super) samples: u32,
+    pub(super) packed: bool,
     passes: Vec<Vec<Dispatch>>,
     programs: Vec<Program>,
     commands: Vec<Command>,
@@ -51,13 +54,10 @@ impl Filter {
         for entry in graph.resources {
             resources.push(gpu.bind(None, entry, data, &[])?);
         }
-        let programs = graph
-            .programs
-            .into_iter()
-            .map(|s| gpu.pipeline(s))
-            .collect::<Result<Vec<_>>>()?;
+        let programs = gpu.programs(graph.programs)?;
         let mut filter = Self {
             samples: graph.view.samples,
+            packed: graph.packed,
             resources,
             commands: graph.commands,
             programs,

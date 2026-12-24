@@ -1001,6 +1001,15 @@ export class WebGPUPathTracer {
 
 	get nativeDenoiseMs() { return this._pathTracer.nativeTraversal?.filterMs; }
 
+	takeNativePixels() {
+
+		const traversal = this._pathTracer.nativeTraversal;
+		const pixels = traversal?.pixels;
+		if ( pixels ) traversal.pixels = null;
+		return pixels;
+
+	}
+
 	async prepareNativeOidn( guides, createNetwork, preview, samples ) {
 
 		const backend = this._renderer.backend;

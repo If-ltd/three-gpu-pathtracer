@@ -403,16 +403,55 @@ impl Gpu {
         }
     }
 
-    fn pipeline(&mut self, source: String) -> Result<Program> {
-        let query = self.query
-            && (source.contains("fn raycastFirstHit(") || source.contains("fn raycastShadow("));
-        if let Some(pipeline) = self.pipelines.get(&source) {
-            return Ok(pipeline.clone());
+    // Front-load independent Metal compilations. The cache is shared by both
+    // sessions, while validation scopes belong to the compiling thread.
+    fn programs(&mut self, sources: Vec<String>) -> Result<Vec<Program>> {
+        let missing: Vec<_> = sources
+            .iter()
+            .filter(|s| !self.pipelines.contains_key(*s))
+            .collect();
+        if !missing.is_empty() {
+            let workers = if cfg!(target_os = "macos") { 4 } else { 1 };
+            let chunk = missing.len().div_ceil(workers);
+            let device = &self.device;
+            let query = self.query;
+            let compile = |batch: &[&String]| {
+                batch
+                    .iter()
+                    .map(|source| Self::compile(device, query, source).map_err(|e| e.to_string()))
+                    .collect::<std::result::Result<Vec<_>, String>>()
+            };
+            let compiled = if missing.len() == chunk {
+                compile(&missing)?
+            } else {
+                std::thread::scope(|scope| {
+                    let jobs: Vec<_> = missing
+                        .chunks(chunk)
+                        .map(|batch| scope.spawn(move || compile(batch)))
+                        .collect();
+                    let mut programs = Vec::new();
+                    for job in jobs {
+                        programs.extend(job.join().map_err(|_| "Metal compiler thread failed")??);
+                    }
+                    Ok::<_, String>(programs)
+                })?
+            };
+            if self.pipelines.len() + missing.len() > PIPELINE_LIMIT {
+                self.pipelines.retain(|key, _| sources.contains(key));
+            }
+            self.pipelines
+                .extend(missing.into_iter().cloned().zip(compiled));
         }
+        Ok(sources.iter().map(|s| self.pipelines[s].clone()).collect())
+    }
+
+    fn compile(device: &Device, hardware: bool, source: &str) -> Result<Program> {
+        let query = hardware
+            && (source.contains("fn raycastFirstHit(") || source.contains("fn raycastShadow("));
         let code = if query {
-            query_shader(&source)?
+            query_shader(source)?
         } else {
-            source.clone()
+            source.to_owned()
         };
         // Naga accepts subgroup builtins via device features. Its WGSL frontend
         // does not accept the browser's enable directive. Reflect live bindings
@@ -438,13 +477,11 @@ impl Gpu {
                 (!entry[id].is_empty()).then_some((b.group as usize, b.binding as usize))
             })
             .collect();
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = self
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("Studio WaveFront"),
-                source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(ir)),
-            });
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Studio WaveFront"),
+            source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(ir)),
+        });
         if pollster::block_on(scope.pop()).is_some() {
             return Err(format!(
                 "Studio WGSL {:?}",
@@ -452,26 +489,19 @@ impl Gpu {
             )
             .into());
         }
-        let pipeline = self
-            .device
-            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: None,
-                layout: None,
-                module: &module,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-        let program = Program {
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        Ok(Program {
             pipeline,
             query,
             used,
-        };
-        if self.pipelines.len() >= PIPELINE_LIMIT {
-            self.pipelines.clear();
-        }
-        self.pipelines.insert(source, program.clone());
-        Ok(program)
+        })
     }
 }
 
@@ -715,10 +745,7 @@ impl Plan {
         let get = |i: usize| resources.get(i).ok_or("Invalid resource index");
         let previous_filter = previous.as_mut().and_then(|plan| plan.filter.take());
         let programs = match graph.programs {
-            Some(sources) => sources
-                .into_iter()
-                .map(|s| gpu.pipeline(s))
-                .collect::<Result<Vec<_>>>()?,
+            Some(sources) => gpu.programs(sources)?,
             None => previous.ok_or("Missing cached programs")?.programs,
         };
         if gpu.query && programs.iter().filter(|p| p.query).count() != 2 {
@@ -922,7 +949,13 @@ impl Plan {
             let size = self.planes[0].size();
             let row = size.width * 16;
             let pitch = row.next_multiple_of(256);
-            let bytes = if compact {
+            let half = !compact
+                && self.planes.len() == 2
+                && self
+                    .filter
+                    .as_ref()
+                    .is_some_and(|f| f.packed && target == f.samples);
+            let bytes = if compact || (half && send) {
                 row * size.height
             } else if send {
                 row * size.height * self.planes.len() as u32
@@ -990,7 +1023,7 @@ impl Plan {
                 {
                     let mapped = self.frame.slice(..).get_mapped_range()?;
                     if filtered {
-                        output.write_all(b"OIDN")?;
+                        output.write_all(if half { b"OIDH" } else { b"OIDN" })?;
                         output.write_all(
                             &(filter_start.elapsed().as_secs_f32() * 1000.0).to_le_bytes(),
                         )?;
@@ -1130,6 +1163,21 @@ pub fn run(
         if len > 0 {
             let mut data = vec![0; len];
             input.read_exact(&mut data)?;
+            // Warm-up has no bindings or samples. Keep an existing view intact.
+            if word(&header, 2) == 0 && word(&header, 3) == u32::MAX {
+                if !sessions.contains_key(&id) || json != len {
+                    return Err("Invalid shader warm-up".into());
+                }
+                let sources = serde_json::from_slice::<Vec<String>>(&data)?;
+                if sources.is_empty() || sources.len() > 64 {
+                    return Err("Invalid shader count".into());
+                }
+                gpu.programs(sources)?;
+                output.write_all(&(STATS as u32).to_le_bytes())?;
+                output.write_all(&[0; STATS as usize])?;
+                output.flush()?;
+                continue;
+            }
             let graph = serde_json::from_slice::<Graph>(&data[..json])?;
             let data = &data[json..];
             if let Some(offset) = graph.geometry {

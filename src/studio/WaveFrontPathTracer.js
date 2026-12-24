@@ -133,7 +133,7 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 
 		if ( this._compilePromiseList ) {
 
-			this._compilePromiseList.push( this.renderer.compileComputeAsync( node ) );
+			this._compilePromiseList.push( this.renderer.compileComputeAsync( node ).then( () => node ) );
 
 		} else {
 
@@ -184,6 +184,15 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 		if ( preparationError ) throw preparationError;
 		const failed = results.find( result => result.status === 'rejected' );
 		if ( failed ) throw failed.reason;
+
+		if ( this.nativeTraversal && this.renderer.backend.device.adapterInfo?.vendor === 'apple' ) {
+
+			// Three has resolved the exact WGSL and layout. Let Metal compile it
+			// while the renderer prepares auxiliary textures and the OIDN graph.
+			const programs = results.map( result => this.renderer._pipelines.get( result.value ).pipeline.computeProgram.code );
+			this.nativeTraversal.precompile( [ ...new Set( programs ) ] );
+
+		}
 
 	}
 

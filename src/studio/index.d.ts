@@ -220,6 +220,7 @@ export class WebGPUPathTracer {
 	} | null> } ): Promise<'bvh' | 'ray-query' | null>;
 	readonly camera: Camera;
 	readonly nativeDenoiseMs?: number;
+	takeNativePixels(): { base: Float32Array; irradiance: Float32Array } | null | undefined;
 	prepareNativeOidn( guides: readonly [ Texture, Texture ],
 		createNetwork: ( device: GPUDevice, registerSpatial: ( code: string, blocks: number, lanes: number ) => void ) => Promise<{ dispose(): void }>,
 		preview: boolean, samples: number ): Promise<void>;
