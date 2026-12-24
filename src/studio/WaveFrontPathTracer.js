@@ -1,3 +1,4 @@
+import { NativeTraversal } from './NativeTraversal.js';
 import { MaterialQueueKernel, MATERIAL_QUEUE_COUNT } from './compute/wavefront/MaterialQueueKernel.js';
 import { PATH_STATE_WORDS } from './compute/wavefront/path-state.js';
 import { CopyPathStateKernel } from './compute/wavefront/CopyPathStateKernel.js';
@@ -201,6 +202,29 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 
 	}
 
+	setNativeTraversal( bvhData, worker, shaders ) {
+
+		// Add only the queue index to the shared Studio trace calls. All result
+		// writes and RNG initialisation stay in the original shader templates.
+		const indexed = source => {
+
+			const call = '( ray, &hitResult )';
+			if ( ! source.includes( call ) ) throw new Error( 'Incompatible Studio trace program' );
+			return source.replace( call, '( ray, &hitResult, index )' );
+
+		};
+		this.nativeTraversal = new NativeTraversal( worker );
+		bvhData.bindCandidates( this.nativeTraversal.hits );
+		const random = this.traceRayKernel.context.random;
+		this.traceRayKernel.dispose();
+		this.traceShadowRayKernel.dispose();
+		this.traceRayKernel = new TraceRayKernel( { traceRay: indexed( shaders.traceRay ) } ).setWorkgroupSize( 64, 1, 1 );
+		this.traceShadowRayKernel = new TraceShadowRayKernel( { traceShadowRay: indexed( shaders.traceShadowRay ) } ).setWorkgroupSize( 64, 1, 1 );
+		this.setRandom( random );
+		this.setBVHData( bvhData );
+
+	}
+
 	setBVHData( bvhData ) {
 
 		this.materialKernel.bvhData = bvhData;
@@ -337,6 +361,7 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 		this.lightsInfo.dispose();
 
 		this.rayDataStorage?.dispose();
+		this.nativeTraversal?.dispose();
 		this.rayQueue?.dispose();
 		this.shadowRayQueue?.dispose();
 		this.rayIntersectionsStorage?.dispose();
@@ -697,6 +722,17 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 					rayDispatchConverter.kernel, traceRayKernel.kernel,
 					shadowDispatchConverter.kernel, traceShadowRayKernel.kernel,
 				];
+				if ( this.nativeTraversal && ! this._compilePromiseList ) {
+
+					const traceNodes = computeList.splice( - 4 );
+					this.pendingTrace = async () => {
+
+						await this.nativeTraversal.trace( renderer, rayQueue, shadowRayQueue, rayCount );
+						for ( const node of traceNodes ) this._compute( node );
+
+					};
+
+				}
 				if ( batch ) {
 
 					this._compute( [ logicKernel.kernel, ...computeList.slice( 2 ) ] );

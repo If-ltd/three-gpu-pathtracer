@@ -3,6 +3,7 @@ use wgpu::util::{BufferInitDescriptor, DeviceExt};
 use wgpu::{AccelerationStructureFlags, AccelerationStructureUpdateMode, BufferUsages};
 
 mod bvh;
+mod candidates;
 mod selection;
 use selection::Selection;
 use std::time::{Duration, Instant};
@@ -18,13 +19,15 @@ fn build_as(
     device: &wgpu::Device,
     encoder: &mut wgpu::CommandEncoder,
     mesh: &wgpu::Buffer,
+    stride: usize,
+    flags: wgpu::AccelerationStructureGeometryFlags,
 ) -> wgpu::Tlas {
     let geometry = wgpu::BlasTriangleGeometrySizeDescriptor {
         vertex_format: wgpu::VertexFormat::Float32x3,
-        vertex_count: (mesh.size() as usize / VERTEX_BYTES) as u32,
+        vertex_count: (mesh.size() as usize / stride) as u32,
         index_format: None,
         index_count: None,
-        flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
+        flags,
     };
     let flags = AccelerationStructureFlags::PREFER_FAST_TRACE;
     let update_mode = AccelerationStructureUpdateMode::Build;
@@ -53,7 +56,7 @@ fn build_as(
                 size: &geometry,
                 vertex_buffer: &mesh,
                 first_vertex: 0,
-                vertex_stride: VERTEX_BYTES as u64,
+                vertex_stride: stride as u64,
                 index_buffer: None,
                 first_index: None,
                 transform_buffer: None,
@@ -71,6 +74,9 @@ fn word(block: &[u8], i: usize) -> u32 {
 
 fn main() -> Result<()> {
     let backend = std::env::args().nth(1).unwrap_or_else(|| "auto".into());
+    if std::env::args().nth(2).as_deref() == Some("--candidates") {
+        return candidates::run(&backend);
+    }
     let session = std::env::args().nth(2).as_deref() == Some("--session");
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
@@ -226,7 +232,15 @@ fn render(
 
     drop(vertices);
     drop(texels);
-    let tlas = rt.then(|| build_as(&device, &mut encoder, &mesh));
+    let tlas = rt.then(|| {
+        build_as(
+            &device,
+            &mut encoder,
+            &mesh,
+            VERTEX_BYTES,
+            wgpu::AccelerationStructureGeometryFlags::OPAQUE,
+        )
+    });
     let mut code = if rt {
         format!("enable wgpu_ray_query;\n{INTEGRATOR}\n{QUERY}")
     } else {

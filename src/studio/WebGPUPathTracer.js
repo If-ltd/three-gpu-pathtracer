@@ -1,3 +1,4 @@
+import { packTraversalScene } from './NativeTraversal.js';
 import { pipelineWgslTagFn } from 'three-mesh-bvh/webgpu';
 import { Box3, DataTexture, LinearFilter, Vector2, Scene, PerspectiveCamera, Color, NoToneMapping, FloatType, Timer, StorageTexture, MeshBasicNodeMaterial, Matrix4, WebGPUCoordinateSystem } from 'three/webgpu';
 import { uv, uniform, varying } from 'three/tsl';
@@ -971,35 +972,24 @@ export class WebGPUPathTracer {
 
 	}
 
-	// A native session owns tracing and returns a complete linear frame. Keep
-	// Studio's existing OIDN guides, tone mapping and canvas presentation.
-	setNativeScene( scene, camera ) {
+	/** Bind a persistent intersection worker to this immutable Studio scene. */
+	async connectTraversal( host ) {
 
-		this.scene = scene;
-		this.camera = camera;
-		this._denoiser?.setScene( scene, camera );
+		const scene = packTraversalScene( this._bvhData );
+		if ( ! scene ) return null;
+		const worker = await host.open( scene );
+		if ( ! worker ) return null;
+		this._pathTracer.setNativeTraversal( this._bvhData, worker, this._waveFrontOptions.pipelineShaders.wavefront );
+		return worker.backend;
 
 	}
 
-	presentNativeFrame( frame, present ) {
+	async renderSampleAsync( options ) {
 
-		const denoiser = this._denoiser;
-		if ( denoiser && ! denoiser.complete && ! denoiser.running && ! denoiser.preparation ) {
-
-			denoiser.update( frame );
-
-		}
-
-		if ( present ) {
-
-			const quad = this._blitQuad;
-			quad.material.fromTexture = this._lowResTarget;
-			quad.material.texture = denoiser?.texture ?? frame;
-			quad.material.opacity = 1;
-			quad.material.transition = 1;
-			quad.render( this._renderer );
-
-		}
+		this.renderSample( options );
+		const trace = this._pathTracer.pendingTrace;
+		this._pathTracer.pendingTrace = null;
+		if ( trace ) await trace();
 
 	}
 
