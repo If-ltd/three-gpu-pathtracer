@@ -716,7 +716,12 @@ export class WebGPUPathTracer {
 		} );
 
 		// Build TLAS and compute functions
-		const bvhData = new PathtracerBVHComputeData( scene, { studioBvh: this._renderer.studioRenderPipeline?.bvh } );
+		const bvhData = new PathtracerBVHComputeData( scene, {
+			studioBvh: this._renderer.studioRenderPipeline?.bvh,
+			// The reduced surface kernel is faster on Apple GPUs, but regresses
+			// substantially on RTX Vulkan. Keep the general shader elsewhere.
+			specializeMaterials: this._renderer.backend.device.adapterInfo?.vendor === 'apple',
+		} );
 		bvhData.update();
 		bvhData.textureAtlas.setTextures( this._renderer, bvhData.textures );
 

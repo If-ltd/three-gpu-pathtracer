@@ -40,7 +40,7 @@ const intersectionResultStruct = new StructTypeNode( {
 // Pathtracer-specific version of the BVHComputeData tht includes material mapping, property structs
 export class PathtracerBVHComputeData extends BVHComputeData {
 
-	constructor( bvh, options = {} ) {
+	constructor( bvh, { specializeMaterials = false, ...options } = {} ) {
 
 		// TODO: once supported we should use the appropriately-sized member sizes
 		super( bvh, {
@@ -53,6 +53,7 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 			},
 			...options,
 		} );
+		this.specializeMaterials = specializeMaterials;
 
 		this.structs.transform = transformStruct;
 		this.structs.material = materialStruct;
@@ -576,7 +577,7 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 		// Transmission is handled by the BSDF. Only cutouts and alpha blending
 		// require divergent opacity sampling during intersection.
 		const alpha = materials.some( m => m.transparent || m.alphaTest > 0 );
-		const layered = materials.some( m =>
+		const layered = ! this.specializeMaterials || materials.some( m =>
 			m.clearcoat || m.clearcoatMap || m.clearcoatNormalMap || m.clearcoatRoughnessMap ||
 			m.sheen || m.sheenColorMap || m.sheenRoughnessMap ||
 			m.iridescence || m.iridescenceMap || m.iridescenceThicknessMap ||
