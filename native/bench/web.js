@@ -29,7 +29,7 @@ async function studio( name ) {
 		toneMapping: 'neutral', exposure: 1, fixedPathBudget: 65536,
 		platform: { createBvhThread: () => new Worker( workerUrl ), loadStudioWorkerWasmBytes: async () => wasm },
 	} );
-	if ( session.pipeline.rayQuery ) throw new Error( 'Studio must use software traversal.' );
+	if ( session.pipeline.nativeBackend ) throw new Error( 'Studio must use software traversal.' );
 	const target = new RenderTarget( width, height, { type: T.FloatType, depthBuffer: false } );
 	const material = new MeshBasicNodeMaterial();
 	material.toneMapped = false;

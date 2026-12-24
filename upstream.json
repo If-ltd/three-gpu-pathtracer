@@ -1,0 +1,25 @@
+{
+  "name": "three-gpu-pathtracer",
+  "version": "0.0.28",
+  "dist": {
+    "shasum": "73696dd6474b116ac8c5f1e12f54c139eec80bb6",
+    "tarball": "https://registry.npmjs.org/three-gpu-pathtracer/-/three-gpu-pathtracer-0.0.28.tgz",
+    "fileCount": 161,
+    "integrity": "sha512-Ybfa6qpRIU2QP4EXQJaawYZzVN4raSFqsr9qhXXVSiCi59fjef0pyyXztYYWqAnX7bweKmD70p2xMEWehl019A==",
+    "signatures": [
+      {
+        "sig": "MEUCIDcH2+wgiD2c7NHIZ1JJu6YMdwxGZpWZFyTRzx999aMyAiEA48zqCiSoURRkWpI5QRUExNlBKQJWyTXNxITve1G/O+I=",
+        "keyid": "SHA256:DhQ8wR5APBvFHLF/+Tc+AYvPOdTpcIDqOhxsBHRwC7U"
+      },
+      {
+        "keyid": "SHA256:DhQ8wR5APBvFHLF/+Tc+AYvPOdTpcIDqOhxsBHRwC7U",
+        "sig": "MEUCIHWcT2I8kufiBpPcQNqKnCDzENIZCE8KjWqeWlpiH0MOAiEAgz0l8ov+Bu+euKvRWJF8n4kmBZi4jRb6kGOrvgl/YWY="
+      }
+    ],
+    "unpackedSize": 2076027,
+    "size": 469592
+  },
+  "gitHead": "9f5b910d5c19e9d0dd9bd200097eec9893f208c7",
+  "license": "MIT",
+  "source": "https://github.com/gkjohnson/three-gpu-pathtracer"
+}

@@ -51,5 +51,5 @@ fn denoise(@builtin(global_invocation_id) id: vec3u) {
             weight += w;
         }
     }
-    outputImage[index] = vec4f(sum / weight, 1);
+    outputImage[index] = vec4f(sum / weight, frame[index].a);
 }

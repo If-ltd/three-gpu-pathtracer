@@ -109,3 +109,4 @@ example/dev-bundle
 screenshots/current/
 
 /native/target/
+/release-assets/

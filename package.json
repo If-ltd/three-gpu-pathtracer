@@ -1,6 +1,6 @@
 {
   "name": "three-gpu-pathtracer",
-  "version": "0.0.28",
+  "version": "0.0.28+moda.1",
   "description": "Path tracing renderer and utilities for three.js built on top of three-mesh-bvh.",
   "module": "src/index.js",
   "main": "build/index.umd.cjs",
@@ -10,13 +10,16 @@
       "require": "./build/index.umd.cjs"
     },
     "./webgpu": "./src/webgpu/index.js",
-    "./src/*": "./src/*"
+    "./src/*": "./src/*",
+    "./studio": "./src/studio/index.js"
   },
   "type": "module",
   "types": "src/index.d.ts",
   "sideEffects": [
     "./src/webgpu/index.js",
-    "./src/webgpu/shims/*.js"
+    "./src/webgpu/shims/*.js",
+    "./src/studio/index.js",
+    "./src/studio/shims/*.js"
   ],
   "files": [
     "src/*",

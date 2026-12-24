@@ -4,8 +4,8 @@ This experimental Three.js renderer runs complete paths on one native device.
 Rust owns acceleration structures, buffers, compute passes, accumulation and
 optional filtering. A Node session uploads one immutable scene, sends a small
 camera and sampling block for each view, and reads one linear RGBA32F frame.
-It does not exchange individual rays with the browser. The existing Studio
-and library renderers retain their own defaults.
+It does not exchange individual rays with the browser. Studio's ERP preload uses the session protocol for compatible scenes.
+Standard browsers retain the Studio WebGPU pipeline.
 
 ## Run
 
@@ -41,7 +41,7 @@ process for every frame. Use it only for offline tasks.
 
 - `bvh` builds a 12-bin SAH tree on the CPU and traverses it in a GPU compute shader. It never requests Ray Query.
 - `ray-query` requires wgpu's experimental Ray Query on Metal or Vulkan. It builds a single opaque BLAS with an identity TLAS instance. This mode fails explicitly if unavailable.
-- `auto` selects Ray Query when advertised by a non-CPU adapter, otherwise BVH. This is capability selection. It does not identify fixed-function hardware or predict speed. On our M1 Pro use explicit `bvh` for the lower measured median.
+- `auto` uses BVH on Apple M1/M2 and when Ray Query is unavailable. Windows RTX adapters with Ray Query use it directly. Other capable adapters run both paths on the scene at up to 128 × 128 and 4 SPP. The lower median of three timed renders after warm-up wins. This excludes compilation and structure builds.
 
 The native executable is intended for trusted local input. A 256-byte little-endian
 uniform block precedes 80-byte world-space vertices and linear RGBA32F texels.

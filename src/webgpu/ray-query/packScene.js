@@ -4,11 +4,51 @@ import { convertToStaticGeometry } from '../../core/utils/convertToStaticGeometr
 export const VERTEX_BYTES = 80;
 export const PARAM_BYTES = 256;
 
+export class UnsupportedSceneError extends Error {}
+
+function writeLight( params, light ) {
+
+	if ( light?.visible ) {
+
+		new Vector3().setFromMatrixPosition( light.matrixWorld ).toArray( params, 40 );
+		new Vector3().setFromMatrixColumn( light.matrixWorld, 0 ).normalize().multiplyScalar( light.width ).toArray( params, 44 );
+		new Vector3().setFromMatrixColumn( light.matrixWorld, 1 ).normalize().multiplyScalar( light.height ).toArray( params, 48 );
+		light.color.clone().multiplyScalar( light.intensity ).toArray( params, 52 );
+
+	} else {
+
+		params.fill( 0, 40, 56 );
+
+	}
+
+}
+
+// Refresh only the uniform block when the camera or its attached light moves.
+export function updateView( scene, camera, params, samples ) {
+
+	if ( ! camera.isPerspectiveCamera || camera.bokehSize > 0 ) throw new UnsupportedSceneError( 'Expected a pinhole camera.' );
+	camera.updateWorldMatrix( true, false );
+	camera.matrixWorld.toArray( params, 4 );
+	camera.projectionMatrixInverse.toArray( params, 20 );
+	new Uint32Array( params.buffer, params.byteOffset, 4 )[ 2 ] = samples;
+	let light = null;
+	scene.traverseVisible( object => {
+
+		if ( ! object.isLight || ! object.layers.test( camera.layers ) ) return;
+		if ( ! object.isRectAreaLight || light ) throw new UnsupportedSceneError( 'Unsupported light change.' );
+		light = object;
+		object.updateWorldMatrix( true, false );
+
+	} );
+	writeLight( params, light );
+
+}
+
 export function packScene( scene, camera, { width, height, samples = 8, bounces = 3, seed = 0, denoise = false } ) {
 
 	if ( ! camera.isPerspectiveCamera || camera.bokehSize > 0 ) {
 
-		throw new Error( 'Ray Query requires a pinhole PerspectiveCamera.' );
+		throw new UnsupportedSceneError( 'Ray Query requires a pinhole PerspectiveCamera.' );
 
 	}
 
@@ -28,9 +68,19 @@ export function packScene( scene, camera, { width, height, samples = 8, bounces 
 
 	}
 
-	if ( scene.background && ! scene.background.isColor && scene.background !== scene.environment ) {
+	const rotated = rotation => rotation.x || rotation.y || rotation.z;
+	if ( ( scene.environment && rotated( scene.environmentRotation ) ) ||
+		( scene.background?.isTexture && ( rotated( scene.backgroundRotation ) || scene.backgroundBlurriness ) ) ) {
 
-		throw new Error( 'Expected a background color or the environment map.' );
+		throw new UnsupportedSceneError( 'Rotated or blurred environments require Studio traversal.' );
+
+	}
+
+	const solid = scene.background;
+	const hdrColor = solid?.isDataTexture && solid.type === FloatType && solid.image.width === 1 && solid.image.height === 1;
+	if ( ! hdrColor && scene.background && ! scene.background.isColor && scene.background !== scene.environment ) {
+
+		throw new UnsupportedSceneError( 'Expected a background color or the environment map.' );
 
 	}
 
@@ -43,13 +93,13 @@ export function packScene( scene, camera, { width, height, samples = 8, bounces 
 
 		if ( ! map ) return 0;
 		if ( images.has( map ) ) return images.get( map );
-		const { data, width, height } = map.image;
+		const { data, width, height } = map.image ?? {};
 		if ( ! map.isDataTexture || map.format !== RGBAFormat || width > 65535 || height > 65535 ||
 			( map !== scene.environment && ( map.wrapS !== ClampToEdgeWrapping || map.wrapT !== ClampToEdgeWrapping ) ) ||
 			 ! [ FloatType, HalfFloatType, UnsignedByteType ].includes( map.type ) ||
-			! width || ! height || data.length !== width * height * 4 || map.channel !== 0 ) {
+			! width || ! height || data?.length !== width * height * 4 || map.channel !== 0 ) {
 
-			throw new Error( 'Expected an RGBA DataTexture on UV0 with clamp wrapping.' );
+			throw new UnsupportedSceneError( 'Expected an RGBA DataTexture on UV0 with clamp wrapping.' );
 
 		}
 
@@ -73,7 +123,7 @@ export function packScene( scene, camera, { width, height, samples = 8, bounces 
 
 			if ( ! object.isRectAreaLight || light ) {
 
-				throw new Error( 'Ray Query supports at most one RectAreaLight and no other lights.' );
+				throw new UnsupportedSceneError( 'Ray Query supports at most one RectAreaLight and no other lights.' );
 
 			}
 
@@ -85,23 +135,25 @@ export function packScene( scene, camera, { width, height, samples = 8, bounces 
 			if ( object.isInstancedMesh || object.isBatchedMesh || Array.isArray( material ) ||
 				geometry.drawRange.start !== 0 || geometry.drawRange.count !== Infinity ) {
 
-				throw new Error( 'Ray Query requires complete single-material meshes without instancing.' );
+				throw new UnsupportedSceneError( 'Ray Query requires complete single-material meshes without instancing.' );
 
 			}
 
 			if ( ! material.visible ) return;
-			if ( ! material.isMeshStandardMaterial || material.transparent || material.vertexColors ||
+			if ( object.visibleToShadowRays === false || material.castShadow === false || material.matte ||
+				material.iridescence || material.anisotropy || material.dispersion || material.alphaHash || material.flatShading ||
+				! material.isMeshStandardMaterial || material.transparent || material.vertexColors ||
 				material.alphaTest || material.transmission || material.clearcoat || material.sheen ||
 				Object.entries( material ).some( ( [ key, value ] ) => key !== 'map' && value?.isTexture ) ) {
 
-				throw new Error( 'Ray Query requires opaque standard PBR materials with optional base-color maps.' );
+				throw new UnsupportedSceneError( 'Ray Query requires opaque standard PBR materials with optional base-color maps.' );
 
 			}
 
 			register( material.map );
-			if ( material.map && ! geometry.attributes.uv ) throw new Error( 'Missing base-color UVs.' );
+			if ( material.map && ! geometry.attributes.uv ) throw new UnsupportedSceneError( 'Missing base-color UVs.' );
 			const count = geometry.index?.count ?? geometry.attributes.position.count;
-			if ( count % 3 !== 0 ) throw new Error( 'Expected complete triangles.' );
+			if ( count % 3 !== 0 ) throw new UnsupportedSceneError( 'Expected complete triangles.' );
 			vertexCount += count;
 			meshes.push( object );
 
@@ -109,9 +161,9 @@ export function packScene( scene, camera, { width, height, samples = 8, bounces 
 
 	} );
 
-	if ( vertexCount === 0 ) throw new Error( 'Ray Query requires a visible mesh.' );
+	if ( vertexCount === 0 ) throw new UnsupportedSceneError( 'Ray Query requires a visible mesh.' );
 
-	if ( vertexCount > 1600000 || pixelCount > 8388608 ) throw new RangeError( 'Scene exceeds storage limits.' );
+	if ( vertexCount > 1600000 || pixelCount > 8388608 ) throw new UnsupportedSceneError( 'Scene exceeds storage limits.' );
 	const data = new ArrayBuffer( PARAM_BYTES + vertexCount * VERTEX_BYTES + pixelCount * 16 );
 	const texels = new Float32Array( data, PARAM_BYTES + vertexCount * VERTEX_BYTES );
 	texels.fill( 1, 0, 4 );
@@ -138,22 +190,16 @@ export function packScene( scene, camera, { width, height, samples = 8, bounces 
 	const params = new Float32Array( data, 0, PARAM_BYTES / 4 );
 	camera.matrixWorld.toArray( params, 4 );
 	camera.projectionMatrixInverse.toArray( params, 20 );
-	if ( scene.background?.isColor ) scene.background.toArray( params, 36 );
-	params[ 39 ] = scene.environment && scene.background === scene.environment ? 1 : 0;
+	if ( solid?.isColor ) solid.toArray( params, 36 );
+	if ( hdrColor ) params.set( solid.image.data.subarray( 0, 3 ), 36 );
+	params[ 39 ] = ! solid ? - 1 : solid === scene.environment ? 1 : 0;
 	const env = scene.environment?.image;
 	new Uint32Array( data, 224, 4 ).set( [ vertexCount, pixelCount, env?.width ?? 0, env?.height ?? 0 ] );
 	params[ 60 ] = scene.environmentIntensity;
 	params[ 61 ] = scene.backgroundIntensity;
 	new Uint32Array( data, 248, 2 ).set( [ seed, denoise ? 1 : 0 ] );
 
-	if ( light ) {
-
-		new Vector3().setFromMatrixPosition( light.matrixWorld ).toArray( params, 40 );
-		new Vector3().setFromMatrixColumn( light.matrixWorld, 0 ).normalize().multiplyScalar( light.width ).toArray( params, 44 );
-		new Vector3().setFromMatrixColumn( light.matrixWorld, 1 ).normalize().multiplyScalar( light.height ).toArray( params, 48 );
-		light.color.clone().multiplyScalar( light.intensity ).toArray( params, 52 );
-
-	}
+	writeLight( params, light );
 
 	const vertices = new Float32Array( data, PARAM_BYTES, vertexCount * VERTEX_BYTES / 4 );
 	const words = new Uint32Array( data, PARAM_BYTES, vertices.length );

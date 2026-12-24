@@ -104,11 +104,26 @@ test( 'opaque texture, HDR, multi-dispatch remainder and guide filter agree on s
 		const filtered = renderNative( scene, view, { ...config, backend: 'bvh', denoise: true } );
 		assert.ok( filtered.every( Number.isFinite ) );
 		assert.notDeepEqual( filtered, reference );
-		if ( renderer.backend === 'bvh' ) t.diagnostic( 'Ray Query unavailable, tested software auto selection.' );
+		t.diagnostic( 'Automatic selection: ' + renderer.backend );
 
 	} finally {
 
 		renderer.close();
+
+	}
+
+} );
+
+test( 'transparent backgrounds retain coverage across dispatches and filtering', () => {
+
+	const scene = new Scene();
+	scene.add( new Mesh( new BoxGeometry(), new MeshStandardMaterial() ) );
+	for ( const denoise of [ false, true ] ) {
+
+		const rgba = renderNative( scene, camera, { ...options, samples: 9, denoise } );
+		assert.equal( rgba[ 3 ], 0 );
+		assert.equal( rgba[ 4 * 144 + 3 ], 1 );
+		assert.ok( rgba.some( ( value, i ) => i % 4 === 3 && value > 0 && value < 1 ) );
 
 	}
 

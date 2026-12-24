@@ -156,7 +156,7 @@ fn baseColor(a: Vertex, b: Vertex, c: Vertex, bc: vec2f) -> vec3f {
 	return base;
 }
 
-fn path(pixel: vec2u) -> vec3f {
+fn path(pixel: vec2u, covered: ptr<function, u32>) -> vec3f {
 	let uv = (vec2f(pixel) + vec2f(random(), random())) / vec2f(params.size);
 	let ndc = uv * vec2f(2, -2) + vec2f(-1, 1);
 	let view = params.inverseProjection * vec4f(ndc, 1, 1);
@@ -170,6 +170,10 @@ fn path(pixel: vec2u) -> vec3f {
 		let hit = trace(origin, direction, dist, false);
 		if (hit.kind == 0u) {
 			if (dist == FAR) {
+				if (depth == 0u && params.background.w < 0.0) {
+					*covered -= 1u;
+					return vec3f(0);
+				}
 				result += throughput * environment(direction, depth == 0u);
 			} else {
 				var weight = 1.0;
@@ -215,18 +219,21 @@ fn path(pixel: vec2u) -> vec3f {
 fn main(@builtin(global_invocation_id) id: vec3u) {
 	if (any(id.xy >= params.size)) { return; }
 	let index = id.y * params.size.x + id.x;
-	// w stores the completed sample count until the final dispatch.
+	// Before the final dispatch both counts are below 4096, exactly representable in 24 bits.
+	// Keep alpha coverage separate from the number of completed samples.
 	let previous = frame[index];
-	let start = u32(previous.w);
+	let start = u32(previous.w) & 4095u;
+	var covered = u32(previous.w) >> 12u;
 	let end = min(start + 4u, params.samples);
 	var sum = previous.rgb;
 	for (var i = start; i < end; i++) {
 		seed = index ^ ((i + params.seedOffset) * 0x9e3779b9u);
-		sum += path(id.xy);
+		covered += 1u;
+		sum += path(id.xy, &covered);
 	}
 	if (end == params.samples) {
-		frame[index] = vec4f(sum / f32(end), 1.0);
+		frame[index] = vec4f(sum / f32(max(covered, 1u)), f32(covered) / f32(end));
 	} else {
-		frame[index] = vec4f(sum, f32(end));
+		frame[index] = vec4f(sum, f32(end | (covered << 12u)));
 	}
 }

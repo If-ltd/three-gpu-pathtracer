@@ -3,6 +3,9 @@ use wgpu::util::{BufferInitDescriptor, DeviceExt};
 use wgpu::{AccelerationStructureFlags, AccelerationStructureUpdateMode, BufferUsages};
 
 mod bvh;
+mod selection;
+use selection::Selection;
+use std::time::{Duration, Instant};
 
 const PARAM_BYTES: usize = 256;
 const VERTEX_BYTES: usize = 80;
@@ -105,18 +108,69 @@ fn main() -> Result<()> {
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         ..Default::default()
-    }))?;
-    let info = adapter.get_info();
-
-    let query = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
-    let available = adapter.features().contains(query) && info.device_type != wgpu::DeviceType::Cpu;
-    let rt = match backend.as_str() {
-        "bvh" => false,
-        "auto" => available,
-        "ray-query" if available => true,
-        "ray-query" => return Err("Ray Query unavailable".into()),
-        _ => return Err("Invalid backend".into()),
+    }));
+    let adapter = match adapter {
+        Ok(adapter) => adapter,
+        Err(wgpu::RequestAdapterError::NotFound { .. }) if session && backend == "auto" => {
+            output.write_all(&[0])?;
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
     };
+    let info = adapter.get_info();
+    let available = adapter
+        .features()
+        .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+        && info.device_type != wgpu::DeviceType::Cpu;
+    drop(input);
+    drop(output);
+    let scene = Scene {
+        params,
+        vertices,
+        texels,
+    };
+    let rt = match selection::select(&backend, available, &info.name, cfg!(windows))? {
+        Selection::Query => true,
+        Selection::Bvh => false,
+        Selection::Measure => {
+            // Bound the probe independently of export resolution. Use the actual
+            // scene and camera, excluding compilation and acceleration structure build.
+            let mut probe = scene.clone();
+            for (i, value) in [width.min(128), height.min(128), 4].into_iter().enumerate() {
+                probe.params[4 * i..4 * i + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            let software = render(&adapter, probe.clone(), false, false, true)?;
+            let hardware = render(&adapter, probe, true, false, true)?;
+            eprintln!("probe bvh={software:?} ray-query={hardware:?}");
+            hardware < software
+        }
+    };
+    render(&adapter, scene, rt, session, false)?;
+    Ok(())
+}
+
+#[derive(Clone)]
+struct Scene {
+    params: [u8; PARAM_BYTES],
+    vertices: Vec<u8>,
+    texels: Vec<u8>,
+}
+
+fn render(
+    adapter: &wgpu::Adapter,
+    scene: Scene,
+    rt: bool,
+    session: bool,
+    probe: bool,
+) -> Result<Duration> {
+    let Scene {
+        mut params,
+        mut vertices,
+        texels,
+    } = scene;
+    let [width, height, vcount] = [0, 1, 56].map(|i| word(&params, i));
+    let info = adapter.get_info();
+    let query = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
     let (features, limits) = if rt {
         (
             query,
@@ -289,6 +343,9 @@ fn main() -> Result<()> {
         if rt { "ray-query" } else { "bvh" },
         vcount / 3
     );
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    let mut timings = Vec::new();
     if session {
         output.write_all(&[if rt { 2 } else { 1 }])?;
         output.flush()?;
@@ -308,6 +365,7 @@ fn main() -> Result<()> {
         if !(1..=4096).contains(&samples) || !(1..=32).contains(&word(&params, 3)) {
             return Err("Invalid samples or depth".into());
         }
+        let start = Instant::now();
         queue.write_buffer(&uniform, 0, &params);
         let mut encoder = device.create_command_encoder(&Default::default());
         encoder.clear_buffer(&frame, 0, None);
@@ -337,6 +395,15 @@ fn main() -> Result<()> {
             });
         device.poll(wgpu::PollType::wait_indefinitely())?;
         receiver.recv()??;
+        if probe {
+            timings.push(start.elapsed());
+            readback.unmap();
+            if timings.len() == 4 {
+                timings[1..].sort_unstable();
+                return Ok(timings[2]);
+            }
+            continue;
+        }
         output.write_all(&readback.slice(..).get_mapped_range()?)?;
         output.flush()?;
         readback.unmap();
@@ -344,5 +411,5 @@ fn main() -> Result<()> {
             break;
         }
     }
-    Ok(())
+    Ok(Duration::ZERO)
 }
