@@ -265,10 +265,7 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 					var didHit = false;
 					for ( var ti = offset; ti < offset + count; ti = ti + 1u ) {
 
-						let triangle = ${ storage.traceTriangles }[ ti ];
-						let i0 = triangle.i0;
-						let i1 = triangle.i1;
-						let i2 = triangle.i2;
+						let triangle = &${ storage.traceTriangles }[ ti ];
 						let a = triangle.a;
 						let b = triangle.b;
 						let c = triangle.c;
@@ -277,7 +274,10 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 						triResult.dist *= ${ scratchRayScalar };
 						if ( triResult.didHit && ( ray.maxDist <= 0.0 || triResult.dist < ray.maxDist ) && ( ! result.didHit || triResult.dist < result.dist ) ) {
 
-							let material = ${ storage.materials }[ ${ currentMaterialIndex } ];
+							let i0 = triangle.i0;
+							let i1 = triangle.i1;
+							let i2 = triangle.i2;
+							let material = &${ storage.materials }[ ${ currentMaterialIndex } ];
 
 							// TODO: if material is a transmissive volume we may need to assume double-sidedness
 							// shadow rays hit both sides
@@ -395,10 +395,10 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 					ray.direction /= len;
 					${ scratchRayScalar } = 1.0 / len;
 
-					let object = ${ storage.transforms }[ objectIndex ];
+					let object = &${ storage.transforms }[ objectIndex ];
 					${ currentMaterialIndex } = object.materialIndex;
 
-					let material = ${ storage.materials }[ object.materialIndex ];
+					let material = &${ storage.materials }[ object.materialIndex ];
 					if ( material.transparent == 1 ) {
 
 						${ baseOpacityScalar } = material.opacity * object.color.a;

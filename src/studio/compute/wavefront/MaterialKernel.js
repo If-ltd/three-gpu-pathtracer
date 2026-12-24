@@ -111,12 +111,11 @@ export class MaterialKernel extends ComputeKernel {
 				}
 
 				let index = ${ workIndex }(workItem);
-                let input = ${ path.load }(index);
-				if ( input.objectIndex < 0 ) {
+				if ( ${ path.read.objectIndex }(index) < 0 ) {
 
 					// the slot's path has terminated: recycle the pixel through the overflow queue and
 					// generate a fresh camera ray
-					var pixelIndex = input.pixelIndex;
+					var pixelIndex = ${ path.read.pixelIndex }(index);
 					let elementCount = atomicLoad( &pixelQueue[ 1 ] );
 					if ( elementCount > 0u ) {
 
@@ -200,7 +199,8 @@ export class MaterialKernel extends ComputeKernel {
 
 				} else {
 
-					// evaluate the surface staged by LogicKernel
+					// Only live surfaces need the full path state.
+					let input = ${ path.load }(index);
 					let indexUV = vec2u( input.pixelIndex >> 16, input.pixelIndex & 0xFFFF );
 					${ rngInit }( indexUV, input.seed, input.currentBounce + input.alphaDepth );
 
@@ -297,9 +297,10 @@ export class MaterialKernel extends ComputeKernel {
 						if ( input.dispersionWavelength < 0.0 ) {
 
 							${ path.write.dispersionWavelength }(index, wavelength);
-							throughputColor *= ${ dispersionColorWeightFunc }( wavelength );
+							let weight = ${ dispersionColorWeightFunc }( wavelength );
+							throughputColor *= weight;
 							${ path.write.throughputColor }(index, throughputColor);
-                        ${ path.write.diffuseThroughput }(index, input.diffuseThroughput * ${ dispersionColorWeightFunc }(wavelength));
+                        ${ path.write.diffuseThroughput }(index, input.diffuseThroughput * weight);
 
 						}
 
@@ -309,9 +310,10 @@ export class MaterialKernel extends ComputeKernel {
 					// the surface's emission and NEE resolve against the attenuated throughput
 					if ( input.side < 0.0 && materialInfo.transmission > 0.0 ) {
 
-						throughputColor *= ${ transmissionAttenuationFunc }( input.dist, materialInfo.attenuationColor, materialInfo.attenuationDistance );
+						let attenuation = ${ transmissionAttenuationFunc }( input.dist, materialInfo.attenuationColor, materialInfo.attenuationDistance );
+						throughputColor *= attenuation;
 						${ path.write.throughputColor }(index, throughputColor);
-                        ${ path.write.diffuseThroughput }(index, input.diffuseThroughput * ${ transmissionAttenuationFunc }(input.dist, materialInfo.attenuationColor, materialInfo.attenuationDistance));
+                        ${ path.write.diffuseThroughput }(index, input.diffuseThroughput * attenuation);
 
 					}
 
@@ -414,7 +416,7 @@ export class MaterialKernel extends ComputeKernel {
 				}
 
 			}
-` : bindPipelineShader(shaderList.materialScatter, { diffuseCoefficient, writeDiffuseThroughput: path.write.diffuseThroughput, writeDiffuseResult: path.write.diffuseResult, writeDiffuseScatter: path.write.diffuseScatter, writeDiffuseLight: path.write.diffuseLight, rayQueue: params.rayQueue, shadowRayQueue: params.shadowRayQueue, pixelQueue: params.pixelQueue, materials: proxy( 'bvhData.value.storage.materials', params ), transforms: proxy( 'bvhData.value.storage.transforms', params ), workIndex: workIndex, load: path.load, sampleCountTarget: params.sampleCountTarget, sampleCountMask: SAMPLE_COUNT_MASK, writePixelIndex: path.write.pixelIndex, writeRayIntersectionIndex: path.write.rayIntersectionIndex, writeShadowRayIntersectionIndex: path.write.shadowRayIntersectionIndex, rngInit: rngInit, rand2: rand2, rngIndexRayJitter: RNG_INDEX_RAY_JITTER, rayStruct: rayStruct, getCameraRayFn: getCameraRayFn, writeOrigin: path.write.origin, writeDirection: path.write.direction, writeSeed: path.write.seed, writeCurrentBounce: path.write.currentBounce, writeThroughputColor: path.write.throughputColor, writeResultColor: path.write.resultColor, writeScatterColor: path.write.scatterColor, writeScatterPdf: path.write.scatterPdf, writeMinPdf: path.write.minPdf, writeIsFullyTransmissive: path.write.isFullyTransmissive, writeEmission: path.write.emission, writeLightPdf: path.write.lightPdf, writeAlphaDepth: path.write.alphaDepth, writeMaxDist: path.write.maxDist, writeDispersionWavelength: path.write.dispersionWavelength, dispersionMinWavelength: DISPERSION_MIN_WAVELENGTH, dispersionMaxWavelength: DISPERSION_MAX_WAVELENGTH, rand1: rand1, rngIndexDispersionWavelength: RNG_INDEX_DISPERSION_WAVELENGTH, sampleActiveFlag: SAMPLE_ACTIVE_FLAG, sampleDispatchedFlag: SAMPLE_DISPATCHED_FLAG, sampleTrianglePointFn: sampleTrianglePointFn, getSurfaceRecordFn: getSurfaceRecordFn, recordRisk: recordRisk, rngIndexAlphaTest: RNG_INDEX_ALPHA_TEST, offsetRayOriginFunc: offsetRayOriginFunc, applyDispersionFunc: applyDispersionFunc, dispersionColorWeightFunc: dispersionColorWeightFunc, transmissionAttenuationFunc: transmissionAttenuationFunc, bsdfSampleFn: bsdfSampleFn, isTerminatingScatterFunc: isTerminatingScatterFunc, rngIndexRussianRoulette: RNG_INDEX_RUSSIAN_ROULETTE, hasContribution: hasContribution, bsdfEvalPdfFn: bsdfEvalPdfFn, writeLightBsdf: path.write.lightBsdf, writeLightBsdfPdf: path.write.lightBsdfPdf, lightEpsilon: LIGHT_EPSILON }));
+` : bindPipelineShader(shaderList.materialScatter, { diffuseCoefficient, writeDiffuseThroughput: path.write.diffuseThroughput, writeDiffuseResult: path.write.diffuseResult, writeDiffuseScatter: path.write.diffuseScatter, writeDiffuseLight: path.write.diffuseLight, rayQueue: params.rayQueue, shadowRayQueue: params.shadowRayQueue, pixelQueue: params.pixelQueue, materials: proxy( 'bvhData.value.storage.materials', params ), transforms: proxy( 'bvhData.value.storage.transforms', params ), workIndex: workIndex, readObjectIndex: path.read.objectIndex, readPixelIndex: path.read.pixelIndex, load: path.load, sampleCountTarget: params.sampleCountTarget, sampleCountMask: SAMPLE_COUNT_MASK, writePixelIndex: path.write.pixelIndex, writeRayIntersectionIndex: path.write.rayIntersectionIndex, writeShadowRayIntersectionIndex: path.write.shadowRayIntersectionIndex, rngInit: rngInit, rand2: rand2, rngIndexRayJitter: RNG_INDEX_RAY_JITTER, rayStruct: rayStruct, getCameraRayFn: getCameraRayFn, writeOrigin: path.write.origin, writeDirection: path.write.direction, writeSeed: path.write.seed, writeCurrentBounce: path.write.currentBounce, writeThroughputColor: path.write.throughputColor, writeResultColor: path.write.resultColor, writeScatterColor: path.write.scatterColor, writeScatterPdf: path.write.scatterPdf, writeMinPdf: path.write.minPdf, writeIsFullyTransmissive: path.write.isFullyTransmissive, writeEmission: path.write.emission, writeLightPdf: path.write.lightPdf, writeAlphaDepth: path.write.alphaDepth, writeMaxDist: path.write.maxDist, writeDispersionWavelength: path.write.dispersionWavelength, dispersionMinWavelength: DISPERSION_MIN_WAVELENGTH, dispersionMaxWavelength: DISPERSION_MAX_WAVELENGTH, rand1: rand1, rngIndexDispersionWavelength: RNG_INDEX_DISPERSION_WAVELENGTH, sampleActiveFlag: SAMPLE_ACTIVE_FLAG, sampleDispatchedFlag: SAMPLE_DISPATCHED_FLAG, sampleTrianglePointFn: sampleTrianglePointFn, getSurfaceRecordFn: getSurfaceRecordFn, recordRisk: recordRisk, rngIndexAlphaTest: RNG_INDEX_ALPHA_TEST, offsetRayOriginFunc: offsetRayOriginFunc, applyDispersionFunc: applyDispersionFunc, dispersionColorWeightFunc: dispersionColorWeightFunc, transmissionAttenuationFunc: transmissionAttenuationFunc, bsdfSampleFn: bsdfSampleFn, isTerminatingScatterFunc: isTerminatingScatterFunc, rngIndexRussianRoulette: RNG_INDEX_RUSSIAN_ROULETTE, hasContribution: hasContribution, bsdfEvalPdfFn: bsdfEvalPdfFn, writeLightBsdf: path.write.lightBsdf, writeLightBsdfPdf: path.write.lightBsdfPdf, lightEpsilon: LIGHT_EPSILON }));
 
 		super( fn( params ) );
 
