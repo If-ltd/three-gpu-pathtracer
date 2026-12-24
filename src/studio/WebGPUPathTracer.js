@@ -998,6 +998,16 @@ export class WebGPUPathTracer {
 
 	}
 
+	get nativeDenoiseMs() { return this._pathTracer.nativeTraversal?.filterMs; }
+
+	async prepareNativeOidn( guides, createNetwork, preview, samples ) {
+
+		const backend = this._renderer.backend;
+		const textures = guides.map( t => backend.get( t ).texture );
+		await this._pathTracer.nativeTraversal.prepareOidn( backend.device, textures, createNetwork, preview, samples );
+
+	}
+
 	async renderSampleAsync( { present = true, target = this.maxSamples, lightingAt } = {} ) {
 
 		const tracer = this._pathTracer;

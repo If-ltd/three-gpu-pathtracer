@@ -6,12 +6,16 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use wgpu::{Device, Queue, TextureFormat as Format, TextureUsages as Usage};
 
+#[path = "wavefront_oidn.rs"]
+mod oidn;
+
 const MAX_BYTES: usize = 512 << 20;
 const STATS: u64 = 32;
 const STEPS: usize = 32;
 
 #[derive(Deserialize)]
 struct Graph {
+    oidn: Option<oidn::FilterGraph>,
     resources: Vec<Resource>,
     programs: Option<Vec<String>>,
     geometry: Option<usize>,
@@ -345,7 +349,7 @@ impl Gpu {
                     dimension,
                     format,
                     usage: if storage {
-                        Usage::STORAGE_BINDING | Usage::COPY_SRC
+                        Usage::STORAGE_BINDING | Usage::TEXTURE_BINDING | Usage::COPY_SRC
                     } else {
                         Usage::TEXTURE_BINDING | Usage::COPY_DST
                     },
@@ -586,6 +590,7 @@ impl LightingPreview {
 }
 
 struct Plan {
+    filter: Option<oidn::Filter>,
     programs: Vec<Program>,
     preview: Option<LightingPreview>,
     resources: Vec<Binding>,
@@ -617,6 +622,65 @@ pub(super) fn map(device: &Device, buffer: &wgpu::Buffer) -> Result<()> {
     device.poll(wgpu::PollType::wait_indefinitely())?;
     rx.recv()??;
     Ok(())
+}
+fn dispatches(
+    gpu: &Gpu,
+    geometry: Option<&Geometry>,
+    list: &[Command],
+    programs: &[Program],
+    resources: &[Binding],
+) -> Result<Vec<Dispatch>> {
+    let get = |i: usize| resources.get(i).ok_or("Invalid resource index");
+    let mut commands = Vec::new();
+    for cmd in list {
+        let Program {
+            pipeline,
+            query,
+            used,
+        } = programs.get(cmd.program).ok_or("Invalid program")?;
+        let mut groups = Vec::new();
+        for (i, ids) in cmd.groups.iter().enumerate() {
+            let entries = ids
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| used.contains(&(i, *j)))
+                .map(|(j, &id)| {
+                    Ok(wgpu::BindGroupEntry {
+                        binding: j as u32,
+                        resource: get(id)?.resource(),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            groups.push(gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(i as u32),
+                entries: &entries,
+            }));
+        }
+        if *query {
+            groups.push(gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(1),
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: geometry.ok_or("Missing TLAS")?.tlas.as_binding(),
+                }],
+            }));
+        }
+        let indirect = if let Some(id) = cmd.indirect {
+            Some(get(id)?.buffer()?.clone())
+        } else {
+            None
+        };
+        commands.push(Dispatch {
+            program: cmd.program,
+            pipeline: pipeline.clone(),
+            groups,
+            grid: cmd.grid,
+            indirect,
+        });
+    }
+    Ok(commands)
 }
 impl Plan {
     fn new(
@@ -657,55 +721,7 @@ impl Plan {
         if gpu.query && programs.iter().filter(|p| p.query).count() != 2 {
             return Err("Expected both Studio radiance and shadow Ray Query kernels".into());
         }
-        let mut commands = Vec::new();
-        for cmd in graph.commands {
-            let Program {
-                pipeline,
-                query,
-                used,
-            } = programs.get(cmd.program).ok_or("Invalid program")?;
-            let mut groups = Vec::new();
-            for (i, ids) in cmd.groups.iter().enumerate() {
-                let entries = ids
-                    .iter()
-                    .enumerate()
-                    .filter(|(j, _)| used.contains(&(i, *j)))
-                    .map(|(j, &id)| {
-                        Ok(wgpu::BindGroupEntry {
-                            binding: j as u32,
-                            resource: get(id)?.resource(),
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                groups.push(gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: None,
-                    layout: &pipeline.get_bind_group_layout(i as u32),
-                    entries: &entries,
-                }));
-            }
-            if *query {
-                groups.push(gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: None,
-                    layout: &pipeline.get_bind_group_layout(1),
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: geometry.ok_or("Missing TLAS")?.tlas.as_binding(),
-                    }],
-                }));
-            }
-            let indirect = if let Some(id) = cmd.indirect {
-                Some(get(id)?.buffer()?.clone())
-            } else {
-                None
-            };
-            commands.push(Dispatch {
-                program: cmd.program,
-                pipeline: pipeline.clone(),
-                groups,
-                grid: cmd.grid,
-                indirect,
-            });
-        }
+        let commands = dispatches(gpu, geometry, &graph.commands, &programs, &resources)?;
         let counters = get(graph.counters)?.buffer()?.clone();
         let queue = get(graph.queue)?.buffer()?.clone();
         let mut planes = vec![get(graph.output)?.texture()?.clone()];
@@ -738,6 +754,10 @@ impl Plan {
         }
         Ok(Self {
             programs,
+            filter: graph
+                .oidn
+                .map(|graph| oidn::Filter::new(gpu, graph, &planes, data))
+                .transpose()?,
             preview: None,
             resources,
             commands,
@@ -761,184 +781,227 @@ impl Plan {
         request: u32,
         output: &mut impl Write,
     ) -> Result<()> {
-        let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        let started = Instant::now();
-        let stage = &self.stages[self.stage];
-        let encode = |mut timing: Option<&mut wavefront_profile::Profile>,
-                      encoder: &mut wgpu::CommandEncoder,
-                      range: std::ops::Range<usize>,
-                      repeat: usize|
-         -> Result<()> {
-            let dispatches = (0..repeat).flat_map(|_| &self.commands[range.clone()]);
-            if let Some(p) = timing.as_deref_mut().filter(|p| p.split_passes) {
-                for cmd in dispatches {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        timestamp_writes: Some(p.pass_writes(cmd.program)?),
-                        ..Default::default()
-                    });
-                    cmd.encode(&mut pass)?;
-                }
-            } else {
-                let mut pass = encoder.begin_compute_pass(&Default::default());
-                for cmd in dispatches {
-                    if let Some(p) = timing.as_deref_mut() {
-                        p.start(&mut pass, cmd.program)?;
+        let group_start = Instant::now();
+        let mut batches = 0;
+        loop {
+            batches += 1;
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let started = Instant::now();
+            let stage = &self.stages[self.stage];
+            let encode = |mut timing: Option<&mut wavefront_profile::Profile>,
+                          encoder: &mut wgpu::CommandEncoder,
+                          range: std::ops::Range<usize>,
+                          repeat: usize|
+             -> Result<()> {
+                let dispatches = (0..repeat).flat_map(|_| &self.commands[range.clone()]);
+                if let Some(p) = timing.as_deref_mut().filter(|p| p.split_passes) {
+                    for cmd in dispatches {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            timestamp_writes: Some(p.pass_writes(cmd.program)?),
+                            ..Default::default()
+                        });
+                        cmd.encode(&mut pass)?;
                     }
-                    cmd.encode(&mut pass)?;
-                    if let Some(p) = timing.as_deref() {
-                        p.end(&mut pass);
+                } else {
+                    let mut pass = encoder.begin_compute_pass(&Default::default());
+                    for cmd in dispatches {
+                        if let Some(p) = timing.as_deref_mut() {
+                            p.start(&mut pass, cmd.program)?;
+                        }
+                        cmd.encode(&mut pass)?;
+                        if let Some(p) = timing.as_deref() {
+                            p.end(&mut pass);
+                        }
                     }
                 }
+                Ok(())
+            };
+            if !self.started {
+                let mut start = stage.begin;
+                if self.stage > 0 {
+                    // Classify and read only the active count before taking slots
+                    // from the queue, exactly like Studio's _advanceAdaptiveStage.
+                    start = stage.loop_start - 1;
+                    encode(profile.as_deref_mut(), &mut encoder, stage.begin..start, 1)?;
+                    encoder.copy_buffer_to_buffer(&self.queue, 4, &self.stats, 0, 4);
+                    if let Some(p) = profile.as_deref() {
+                        p.resolve(&mut encoder);
+                    }
+                    gpu.queue.submit([encoder.finish()]);
+                    map(&gpu.device, &self.stats)?;
+                    if let Some(p) = profile.as_deref_mut() {
+                        p.collect(&gpu.device)?;
+                    }
+                    self.active = word(&self.stats.slice(..).get_mapped_range()?, 0);
+                    self.stats.unmap();
+                    let slots = self.active.min(stage.capacity).to_le_bytes();
+                    for &(id, offset) in &stage.slots {
+                        gpu.queue.write_buffer(
+                            self.resources
+                                .get(id)
+                                .ok_or("Missing slot uniform")?
+                                .buffer()?,
+                            offset,
+                            &slots,
+                        );
+                    }
+                    encoder = gpu.device.create_command_encoder(&Default::default());
+                }
+                encode(
+                    profile.as_deref_mut(),
+                    &mut encoder,
+                    start..stage.loop_start,
+                    1,
+                )?;
+                self.started = true;
             }
-            Ok(())
-        };
-        if !self.started {
-            let mut start = stage.begin;
-            if self.stage > 0 {
-                // Classify and read only the active count before taking slots
-                // from the queue, exactly like Studio's _advanceAdaptiveStage.
-                start = stage.loop_start - 1;
-                encode(profile.as_deref_mut(), &mut encoder, stage.begin..start, 1)?;
-                encoder.copy_buffer_to_buffer(&self.queue, 4, &self.stats, 0, 4);
-                if let Some(p) = profile.as_deref() {
-                    p.resolve(&mut encoder);
-                }
-                gpu.queue.submit([encoder.finish()]);
-                map(&gpu.device, &self.stats)?;
-                if let Some(p) = profile.as_deref_mut() {
-                    p.collect(&gpu.device)?;
-                }
-                self.active = word(&self.stats.slice(..).get_mapped_range()?, 0);
-                self.stats.unmap();
-                let slots = self.active.min(stage.capacity).to_le_bytes();
-                for &(id, offset) in &stage.slots {
-                    gpu.queue.write_buffer(
-                        self.resources
-                            .get(id)
-                            .ok_or("Missing slot uniform")?
-                            .buffer()?,
-                        offset,
-                        &slots,
-                    );
-                }
-                encoder = gpu.device.create_command_encoder(&Default::default());
+            if self.active > 0 {
+                encode(
+                    profile.as_deref_mut(),
+                    &mut encoder,
+                    stage.loop_start..stage.tally,
+                    STEPS,
+                )?;
             }
             encode(
                 profile.as_deref_mut(),
                 &mut encoder,
-                start..stage.loop_start,
+                stage.tally..stage.end,
                 1,
             )?;
-            self.started = true;
-        }
-        if self.active > 0 {
-            encode(
-                profile.as_deref_mut(),
-                &mut encoder,
-                stage.loop_start..stage.tally,
-                STEPS,
-            )?;
-        }
-        encode(
-            profile.as_deref_mut(),
-            &mut encoder,
-            stage.tally..stage.end,
-            1,
-        )?;
-        encoder.copy_buffer_to_buffer(&self.counters, 0, &self.stats, 0, 24);
+            encoder.copy_buffer_to_buffer(&self.counters, 0, &self.stats, 0, 24);
 
-        if let Some(p) = profile.as_deref() {
-            p.resolve(&mut encoder);
-        }
-        gpu.queue.submit([encoder.finish()]);
-        map(&gpu.device, &self.stats)?;
-        if let Some(p) = profile.as_deref_mut() {
-            p.collect(&gpu.device)?;
-        }
-        let mut stats = [0; STATS as usize];
-        stats.copy_from_slice(&self.stats.slice(..).get_mapped_range()?);
-        self.stats.unmap();
-        let pixels = word(&stats, 4);
-        if pixels == 0 {
-            stats[..24].fill(0)
-        }
-        if self.active == 0 {
-            stats[20..24].copy_from_slice(&self.stages.last().unwrap().limit.to_le_bytes());
-        }
-        let count = word(&stats, if self.adaptive { 5 } else { 0 });
-        stats[24..28].copy_from_slice(&stage.limit.to_le_bytes());
-        if self.adaptive && count >= stage.limit && self.stage + 1 < self.stages.len() {
-            self.stage += 1;
-            self.started = false;
-        }
-        if self.adaptive && count >= self.stages.last().unwrap().limit {
-            self.active = 0;
-        }
-        stats[28..32].copy_from_slice(&self.active.to_le_bytes());
-        let compute_ms = started.elapsed().as_secs_f64() * 1e3;
-        // 0 = counts only, 1 = full presentation, >=2 = first sample
-        // eligible for a packed lighting preview. Completion always wins.
-        let compact = request >= 2 && count >= request && count < target;
-        if compact && self.planes.len() != 2 {
-            return Err("Lighting preview requires two planes".into());
-        }
-        let send = request == 1 || compact || count >= target;
-        let size = self.planes[0].size();
-        let row = size.width * 16;
-        let pitch = row.next_multiple_of(256);
-        let bytes = if compact {
-            row * size.height
-        } else if send {
-            row * size.height * self.planes.len() as u32
-        } else {
-            0
-        };
-        output.write_all(&(STATS as u32 + bytes).to_le_bytes())?;
-        output.write_all(&stats)?;
-        if send {
-            let mut encoder = gpu.device.create_command_encoder(&Default::default());
-            if compact {
-                let preview = self
-                    .preview
-                    .get_or_insert_with(|| LightingPreview::new(&gpu.device, &self.planes, bytes));
-                preview.encode(&mut encoder, &self.frame, size);
-            } else {
-                for (i, plane) in self.planes.iter().enumerate() {
-                    encoder.copy_texture_to_buffer(
-                        plane.as_image_copy(),
-                        wgpu::TexelCopyBufferInfo {
-                            buffer: &self.frame,
-                            layout: wgpu::TexelCopyBufferLayout {
-                                offset: i as u64 * pitch as u64 * size.height as u64,
-                                bytes_per_row: Some(pitch),
-                                rows_per_image: None,
-                            },
-                        },
-                        size,
-                    );
-                }
+            if let Some(p) = profile.as_deref() {
+                p.resolve(&mut encoder);
             }
             gpu.queue.submit([encoder.finish()]);
-            map(&gpu.device, &self.frame)?;
+            map(&gpu.device, &self.stats)?;
+            if let Some(p) = profile.as_deref_mut() {
+                p.collect(&gpu.device)?;
+            }
+            let mut stats = [0; STATS as usize];
+            stats.copy_from_slice(&self.stats.slice(..).get_mapped_range()?);
+            self.stats.unmap();
+            let pixels = word(&stats, 4);
+            if pixels == 0 {
+                stats[..24].fill(0)
+            }
+            if self.active == 0 {
+                stats[20..24].copy_from_slice(&self.stages.last().unwrap().limit.to_le_bytes());
+            }
+            let count = word(&stats, if self.adaptive { 5 } else { 0 });
+            stats[24..28].copy_from_slice(&stage.limit.to_le_bytes());
+            if self.adaptive && count >= stage.limit && self.stage + 1 < self.stages.len() {
+                self.stage += 1;
+                self.started = false;
+            }
+            if self.adaptive && count >= self.stages.last().unwrap().limit {
+                self.active = 0;
+            }
+            stats[28..32].copy_from_slice(&self.active.to_le_bytes());
+            let compute_ms = started.elapsed().as_secs_f64() * 1e3;
+            // 0 = counts only, 1 = full presentation, >=2 = first sample
+            // eligible for a packed lighting preview. Completion always wins.
+            let compact = request >= 2 && count >= request && count < target;
+            if compact && self.planes.len() != 2 {
+                return Err("Lighting preview requires two planes".into());
+            }
+            let send = request == 1 || compact || count >= target;
+            let size = self.planes[0].size();
+            let row = size.width * 16;
+            let pitch = row.next_multiple_of(256);
+            let bytes = if compact {
+                row * size.height
+            } else if send {
+                row * size.height * self.planes.len() as u32
+            } else {
+                0
+            };
+            // Bound cancellation latency. Never skip a requested preview or
+            // convergence check. Profiling retains individual dispatch intervals.
+            if self.filter.is_some()
+                && !send
+                && profile.is_none()
+                && batches < 4
+                && group_start.elapsed().as_millis() < 80
             {
-                let mapped = self.frame.slice(..).get_mapped_range()?;
-                if compact {
-                    output.write_all(&mapped[..bytes as usize])?;
-                } else if pitch == row {
-                    output.write_all(&mapped)?
+                continue;
+            }
+            let filtered = self
+                .filter
+                .as_ref()
+                .is_some_and(|f| compact || (count >= target && target == f.samples));
+            let extra = if filtered { 8 } else { 0 };
+            output.write_all(&(STATS as u32 + bytes + extra).to_le_bytes())?;
+            output.write_all(&stats)?;
+            let filter_start = Instant::now();
+            if send {
+                let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                if filtered {
+                    self.filter.as_ref().unwrap().encode(
+                        &mut encoder,
+                        &self.frame,
+                        compact,
+                        bytes,
+                        profile.as_deref_mut(),
+                    )?;
+                    if let Some(p) = profile.as_deref() {
+                        p.resolve(&mut encoder);
+                    }
+                } else if compact {
+                    let preview = self.preview.get_or_insert_with(|| {
+                        LightingPreview::new(&gpu.device, &self.planes, bytes)
+                    });
+                    preview.encode(&mut encoder, &self.frame, size);
                 } else {
-                    for line in mapped.chunks_exact(pitch as usize) {
-                        output.write_all(&line[..row as usize])?
+                    for (i, plane) in self.planes.iter().enumerate() {
+                        encoder.copy_texture_to_buffer(
+                            plane.as_image_copy(),
+                            wgpu::TexelCopyBufferInfo {
+                                buffer: &self.frame,
+                                layout: wgpu::TexelCopyBufferLayout {
+                                    offset: i as u64 * pitch as u64 * size.height as u64,
+                                    bytes_per_row: Some(pitch),
+                                    rows_per_image: None,
+                                },
+                            },
+                            size,
+                        );
                     }
                 }
+                gpu.queue.submit([encoder.finish()]);
+                map(&gpu.device, &self.frame)?;
+                if filtered {
+                    if let Some(p) = profile.as_deref_mut() {
+                        p.collect(&gpu.device)?;
+                    }
+                }
+                {
+                    let mapped = self.frame.slice(..).get_mapped_range()?;
+                    if filtered {
+                        output.write_all(b"OIDN")?;
+                        output.write_all(
+                            &(filter_start.elapsed().as_secs_f32() * 1000.0).to_le_bytes(),
+                        )?;
+                    }
+                    if compact || filtered {
+                        output.write_all(&mapped[..bytes as usize])?;
+                    } else if pitch == row {
+                        output.write_all(&mapped)?
+                    } else {
+                        for line in mapped.chunks_exact(pitch as usize) {
+                            output.write_all(&line[..row as usize])?
+                        }
+                    }
+                }
+                self.frame.unmap();
             }
-            self.frame.unmap();
+            output.flush()?;
+            if let Some(p) = profile {
+                p.log(serde_json::json!({"size":[size.width,size.height],"compute_ms":compute_ms,"wall_ms":started.elapsed().as_secs_f64()*1e3,"bytes":bytes,"target":target,"min":count,"stage":stage.limit,"active":self.active}))?;
+            }
+            return Ok(());
         }
-        output.flush()?;
-        if let Some(p) = profile {
-            p.log(serde_json::json!({"size":[size.width,size.height],"compute_ms":compute_ms,"wall_ms":started.elapsed().as_secs_f64()*1e3,"bytes":bytes,"target":target,"min":count,"stage":stage.limit,"active":self.active}))?;
-        }
-        Ok(())
     }
 }
 

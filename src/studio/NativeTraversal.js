@@ -1,3 +1,4 @@
+import { recordOidn } from './NativeOidn.js';
 import { Matrix4, Vector3 } from 'three/webgpu';
 
 // Read the same instance/cluster ranges as the Studio TLAS. In particular two
@@ -291,6 +292,7 @@ export class NativeTraversal {
 	reset() {
 
 		this.limit = null;
+		this.filterMs = 0;
 		this.counts = { min: 0, max: 0, avg: 0 };
 
 	}
@@ -299,6 +301,28 @@ export class NativeTraversal {
 
 		this.scene = scene;
 		this.geometryDirty = this.worker.backend === 'ray-query';
+		this.reset();
+
+	}
+
+	async prepareOidn( device, textures, createNetwork, preview, samples ) {
+
+		const { width, height } = textures[ 0 ];
+		const key = [ width, height, preview ].join( '/' );
+		if ( this.filterKey !== key ) {
+
+			this.network = await recordOidn( device, textures[ 0 ], createNetwork, preview );
+			this.filterKey = key;
+
+		}
+		const guides = textures.map( t => ( { kind: 'texture', format: t.format, width, height, layers: 1,
+			levels: 1, dimension: '2d', array: false, storage: false } ) );
+		this.filter = {
+			graph: { ...this.network.graph, guides, samples },
+			uploads: [ ...this.network.uploads, ...guides.map( ( descriptor, i ) => ( {
+				descriptor, data: () => readTexture( device, textures[ i ] ),
+			} ) ) ],
+		};
 		this.reset();
 
 	}
@@ -317,7 +341,13 @@ export class NativeTraversal {
 		}
 		const geometry = this.geometryDirty ? packTraversalScene( this.scene ) : null;
 		if ( this.geometryDirty && ! geometry ) throw new Error( 'Invalid updated Ray Query geometry' );
-		const packet = await encode( plan, target, lightingAt ?? present, geometry );
+		if ( plan && this.filter ) {
+
+			plan.graph.oidn = this.filter.graph;
+			plan.uploads.push( ...this.filter.uploads );
+
+		}
+		const packet = await encode( plan, target, lightingAt ?? ( ! this.filter && present ), geometry );
 		const frame = await this.worker.render( packet );
 		if ( plan ) {
 
@@ -336,18 +366,28 @@ export class NativeTraversal {
 		const { width, height } = tracer.outputTarget;
 		const planes = tracer.captureDiffuse ? [ tracer.outputTarget, tracer.diffuseTarget ] : [ tracer.outputTarget ];
 		const bytes = width * height * 16;
-		if ( lightingAt !== undefined && tracer.captureDiffuse && frame.length === 32 + bytes ) {
+		const compact = lightingAt !== undefined && tracer.captureDiffuse && frame.length < 32 + 2 * bytes;
+		let offset = 32;
+		if ( this.filter && ( compact || target === this.filter.graph.samples ) ) {
 
-			const base = new Uint16Array( frame.buffer, frame.byteOffset + 32, width * height * 4 );
+			const header = new DataView( frame.buffer, frame.byteOffset, frame.length );
+			if ( header.getUint32( offset ) !== 0x4f49444e ) throw new Error( 'Missing native OIDN output' );
+			this.filterMs += header.getFloat32( offset + 4, true );
+			offset += 8;
+
+		}
+		if ( lightingAt !== undefined && tracer.captureDiffuse && frame.length === offset + bytes ) {
+
+			const base = new Uint16Array( frame.buffer, frame.byteOffset + offset, width * height * 4 );
 			const irradiance = new Uint16Array( frame.buffer, base.byteOffset + base.byteLength, base.length );
 			return { base, irradiance };
 
 		}
-		if ( frame.length !== 32 + planes.length * bytes ) throw new Error( 'Invalid WaveFront frame' );
+		if ( frame.length !== offset + planes.length * bytes ) throw new Error( 'Invalid WaveFront frame' );
 		for ( const [ i, plane ] of planes.entries() ) {
 
 			backend.device.queue.writeTexture( { texture: backend.get( plane ).texture }, frame,
-				{ offset: 32 + i * bytes, bytesPerRow: width * 16 }, [ width, height ] );
+				{ offset: offset + i * bytes, bytesPerRow: width * 16 }, [ width, height ] );
 
 		}
 		return true;

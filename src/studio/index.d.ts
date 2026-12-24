@@ -218,6 +218,11 @@ export class WebGPUPathTracer {
 		render( packet: Uint8Array ): Promise<Uint8Array>;
 		close(): void;
 	} | null> } ): Promise<'bvh' | 'ray-query' | null>;
+	readonly camera: Camera;
+	readonly nativeDenoiseMs?: number;
+	prepareNativeOidn( guides: readonly [ Texture, Texture ],
+		createNetwork: ( device: GPUDevice, registerSpatial: ( code: string, blocks: number ) => void ) => Promise<{ dispose(): void }>,
+		preview: boolean, samples: number ): Promise<void>;
 	renderSampleAsync( options?: { present?: boolean; target?: number; lightingAt?: number } ): Promise<void | { base: Uint16Array; irradiance: Uint16Array }>;
 	renderSample( options?: { present?: boolean } ): void;
 	renderDebugBounds( options?: DebugBoundsOptions ): void;
