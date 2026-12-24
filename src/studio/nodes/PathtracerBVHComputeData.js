@@ -217,13 +217,6 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 			intersectsBoundsFn: pipelineWgslTagFn(108)`
 				fn rayIntersectsBounds( ray: ${ rayStruct }, bounds: ${ bvhNodeBoundsStruct }, result: ptr<function, ${ intersectionResultStruct }> ) -> u32 {
 
-					// early-out if our object is completely transparent
-					if ( ${ baseOpacityScalar } == 0.0 ) {
-
-						return 0u;
-
-					}
-
 					let boundsMin = vec3( bounds.min[0], bounds.min[1], bounds.min[2] );
 					let boundsMax = vec3( bounds.max[0], bounds.max[1], bounds.max[2] );
 
@@ -238,23 +231,12 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 					let t1 = min( min( tMaxHit.x, tMaxHit.y ), tMaxHit.z );
 
 					let dist = max( t0, 0.0 );
-					if ( t1 < dist ) {
-
-						return 0u;
-
-					} else if ( ray.maxDist > 0.0 && dist * ${ scratchRayScalar } >= ray.maxDist ) {
-
-						return 0u;
-
-					} else if ( result.didHit && dist * ${ scratchRayScalar } >= result.dist ) {
-
-						return 0u;
-
-					} else {
-
-						return 1u;
-
-					}
+					let worldDist = dist * ${ scratchRayScalar };
+					// Evaluate both children without divergent early returns.
+					let reject = ( ${ baseOpacityScalar } == 0.0 ) | ( t1 < dist )
+						| ( ( ray.maxDist > 0.0 ) & ( worldDist >= ray.maxDist ) )
+						| ( result.didHit & ( worldDist >= result.dist ) );
+					return select( 1u, 0u, reject );
 
 				}
 

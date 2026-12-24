@@ -504,6 +504,21 @@ struct Dispatch {
     grid: Option<[u32; 3]>,
     indirect: Option<wgpu::Buffer>,
 }
+impl Dispatch {
+    fn encode(&self, pass: &mut wgpu::ComputePass<'_>) -> Result<()> {
+        pass.set_pipeline(&self.pipeline);
+        for (i, group) in self.groups.iter().enumerate() {
+            pass.set_bind_group(i as u32, group, &[])
+        }
+        if let Some(buffer) = &self.indirect {
+            pass.dispatch_workgroups_indirect(buffer, 0)
+        } else {
+            let [x, y, z] = self.grid.ok_or("Missing dispatch size")?;
+            pass.dispatch_workgroups(x, y, z)
+        }
+        Ok(())
+    }
+}
 struct LightingPreview {
     pipeline: wgpu::ComputePipeline,
     group: wgpu::BindGroup,
@@ -754,22 +769,22 @@ impl Plan {
                       range: std::ops::Range<usize>,
                       repeat: usize|
          -> Result<()> {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
-            for _ in 0..repeat {
-                for cmd in &self.commands[range.clone()] {
-                    pass.set_pipeline(&cmd.pipeline);
-                    for (i, group) in cmd.groups.iter().enumerate() {
-                        pass.set_bind_group(i as u32, group, &[])
-                    }
+            let dispatches = (0..repeat).flat_map(|_| &self.commands[range.clone()]);
+            if let Some(p) = timing.as_deref_mut().filter(|p| p.split_passes) {
+                for cmd in dispatches {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        timestamp_writes: Some(p.pass_writes(cmd.program)?),
+                        ..Default::default()
+                    });
+                    cmd.encode(&mut pass)?;
+                }
+            } else {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                for cmd in dispatches {
                     if let Some(p) = timing.as_deref_mut() {
                         p.start(&mut pass, cmd.program)?;
                     }
-                    if let Some(b) = &cmd.indirect {
-                        pass.dispatch_workgroups_indirect(b, 0)
-                    } else {
-                        let [x, y, z] = cmd.grid.ok_or("Missing dispatch size")?;
-                        pass.dispatch_workgroups(x, y, z)
-                    }
+                    cmd.encode(&mut pass)?;
                     if let Some(p) = timing.as_deref() {
                         p.end(&mut pass);
                     }
@@ -959,7 +974,7 @@ pub fn run(
             | wgpu::Features::SUBGROUP);
     let path = std::env::var_os("MODA_WAVEFRONT_PROFILE");
     if path.is_some() {
-        desc.required_features |= wavefront_profile::FEATURES;
+        desc.required_features |= wavefront_profile::features(&adapter);
     }
     desc.required_limits = adapter.limits();
     if rt {

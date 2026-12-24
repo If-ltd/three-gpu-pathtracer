@@ -179,8 +179,6 @@ export class MaterialKernel extends ComputeKernel {
 					${ path.write.throughputColor }(index, vec3f( 1.0 ));
                     ${ path.write.diffuseThroughput }(index, vec3f(0.0));
                     ${ path.write.diffuseResult }(index, vec3f(0.0));
-                    ${ path.write.diffuseScatter }(index, vec3f(0.0));
-                    ${ path.write.diffuseLight }(index, vec3f(0.0));
 					${ path.write.resultColor }(index, vec4f( 0.0, 0.0, 0.0, 1.0 ));
 					${ path.write.scatterColor }(index, vec3f( 1.0 ));
 					${ path.write.scatterPdf }(index, 1.0);
@@ -204,8 +202,8 @@ export class MaterialKernel extends ComputeKernel {
 					let indexUV = vec2u( input.pixelIndex >> 16, input.pixelIndex & 0xFFFF );
 					${ rngInit }( indexUV, input.seed, input.currentBounce + input.alphaDepth );
 
-					let objectInfo = transforms[ u32( input.objectIndex ) ];
-					var materialInfo = ( *materials )[ objectInfo.materialIndex ];
+					let objectInfo = &transforms[ u32( input.objectIndex ) ];
+					let materialInfo = &( *materials )[ objectInfo.materialIndex ];
 
 					// a matte surface hit by the camera ray renders as a fully transparent
 					let isMatte = materialInfo.matte != 0 && input.currentBounce == 0u;
@@ -220,13 +218,11 @@ export class MaterialKernel extends ComputeKernel {
 
 					}
 
-					// apply per-object colors
-					materialInfo.color *= objectInfo.color.rgb;
-					materialInfo.opacity *= objectInfo.color.a;
-
 					var vertexData = ${ sampleTrianglePointFn }( input.barycoord, input.indices );
 					vertexData.normal = normalize( transpose( objectInfo.inverseMatrixWorld ) * vertexData.normal );
-					vertexData.tangent = vec4f( ( objectInfo.matrixWorld * vec4f( vertexData.tangent.xyz, 0.0 ) ).xyz, vertexData.tangent.w );
+					if ( materialInfo.normalMap != -1 || materialInfo.clearcoatNormalMap != -1 || materialInfo.anisotropy != 0.0 ) {
+						vertexData.tangent = vec4f( ( objectInfo.matrixWorld * vec4f( vertexData.tangent.xyz, 0.0 ) ).xyz, vertexData.tangent.w );
+					}
 					vertexData.position = objectInfo.matrixWorld * vertexData.position;
 
 					let view = - input.direction;
@@ -235,7 +231,7 @@ export class MaterialKernel extends ComputeKernel {
 					// from the Cycles "filter glossy" approach in integrator/surface_shader.h
 					let blurRoughness = sqrt( clamp( 1.0 - filterGlossy * input.minPdf, 0.0, 1.0 ) ) * 0.5;
 
-					var surface = ${ getSurfaceRecordFn }( materialInfo, vertexData, input.side, input.normal, view, blurRoughness );
+					var surface = ${ getSurfaceRecordFn }( objectInfo.materialIndex, objectInfo.color, vertexData, input.side, input.normal, view, blurRoughness );
 
                     if (input.currentBounce == 0u) {
                         // Evaluate maps too. Names, part IDs and model identity play no role.
@@ -320,8 +316,11 @@ export class MaterialKernel extends ComputeKernel {
 					// sample the next bounce direction and stage the scatter state for LogicKernel
 					var scatterRec = ${ bsdfSampleFn }( view, surface );
 					let newBounce = input.currentBounce + 1u;
-                    ${ path.write.diffuseScatter }(index, ${ diffuseCoefficient }(scatterRec.diffuseCoefficient, surface, input.currentBounce));
-                    ${ path.write.diffuseLight }(index, vec3f(0.0));
+                    // Logic reads these coefficients only at bounce one, and
+                    // reads diffuseLight only for a queued shadow sample.
+                    if (input.currentBounce == 0u) {
+                        ${ path.write.diffuseScatter }(index, ${ diffuseCoefficient }(scatterRec.diffuseCoefficient, surface, input.currentBounce));
+                    }
 
 					// decide termination now so finished paths skip the bounce trace entirely - a
 					// zeroed pdf reads as a terminating scatter in LogicKernel, which still resolves
@@ -385,7 +384,9 @@ export class MaterialKernel extends ComputeKernel {
 						if ( evalRec.pdf > 0.0 && ${ hasContribution }(throughputColor, input.lightEmission, evalRec.color) ) {
 
 							${ path.write.lightBsdf }(index, evalRec.color);
-                            ${ path.write.diffuseLight }(index, ${ diffuseCoefficient }(evalRec.diffuseCoefficient, surface, input.currentBounce));
+                            if (input.currentBounce == 0u) {
+                                ${ path.write.diffuseLight }(index, ${ diffuseCoefficient }(evalRec.diffuseCoefficient, surface, input.currentBounce));
+                            }
 							${ path.write.lightBsdfPdf }(index, evalRec.pdf);
 
 							let shadowIndex = atomicAdd( &shadowRayQueue[ 0 ].length, 1u );

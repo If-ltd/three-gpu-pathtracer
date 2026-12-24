@@ -1,10 +1,11 @@
 // Optional GPU timestamps. The production path neither requests the feature
-// nor allocates query buffers. Each dispatch pair stays in its original pass.
+// nor allocates query buffers. Only profiling splits passes on stage-boundary devices.
 use super::*;
 use std::collections::BTreeMap;
-pub const FEATURES: wgpu::Features = wgpu::Features::TIMESTAMP_QUERY
-    .union(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
-    .union(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES);
+pub fn features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    wgpu::Features::TIMESTAMP_QUERY
+        | (adapter.features() & wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES)
+}
 
 pub struct Profile {
     queries: wgpu::QuerySet,
@@ -15,6 +16,7 @@ pub struct Profile {
     totals: BTreeMap<String, f64>,
     file: std::fs::File,
     period: f64,
+    pub(super) split_passes: bool,
 }
 
 impl Profile {
@@ -52,6 +54,9 @@ impl Profile {
             order: vec![],
             totals: BTreeMap::new(),
             file,
+            split_passes: !device
+                .features()
+                .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES),
             period: queue.get_timestamp_period() as f64 / 1e6,
         })
     }
@@ -73,12 +78,27 @@ impl Profile {
             .collect();
     }
 
-    pub fn start(&mut self, pass: &mut wgpu::ComputePass<'_>, id: usize) -> Result<()> {
-        if self.order.len() * 2 >= wgpu::QUERY_SET_MAX_QUERIES as usize {
+    fn reserve(&mut self, id: usize) -> Result<u32> {
+        let index = self.order.len() as u32 * 2;
+        if index >= wgpu::QUERY_SET_MAX_QUERIES {
             return Err("WaveFront timestamp capacity exceeded".into());
         }
-        pass.write_timestamp(&self.queries, self.order.len() as u32 * 2);
         self.order.push(id);
+        Ok(index)
+    }
+
+    pub fn pass_writes(&mut self, id: usize) -> Result<wgpu::ComputePassTimestampWrites<'_>> {
+        let index = self.reserve(id)?;
+        Ok(wgpu::ComputePassTimestampWrites {
+            query_set: &self.queries,
+            beginning_of_pass_write_index: Some(index),
+            end_of_pass_write_index: Some(index + 1),
+        })
+    }
+
+    pub fn start(&mut self, pass: &mut wgpu::ComputePass<'_>, id: usize) -> Result<()> {
+        let index = self.reserve(id)?;
+        pass.write_timestamp(&self.queries, index);
         Ok(())
     }
     pub fn end(&self, pass: &mut wgpu::ComputePass<'_>) {
@@ -108,7 +128,7 @@ impl Profile {
         writeln!(
             self.file,
             "{}",
-            serde_json::json!({"kernels_ms":self.totals,"batch":record})
+            serde_json::json!({"kernels_ms":self.totals,"batch":record,"split_passes":self.split_passes})
         )?;
         self.totals.clear();
         Ok(())
