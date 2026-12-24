@@ -840,7 +840,13 @@ export class WebGPUPathTracer {
 	updateMaterials() {
 
 		const { _bvhData, _renderer } = this;
-		_bvhData.updateMaterials();
+		if ( _bvhData.updateMaterials() ) {
+
+			_bvhData.useTransparencyRaycastFn();
+			this._pathTracer.setBVHData( _bvhData );
+
+		}
+
 		_bvhData.textureAtlas.setTextures( _renderer, _bvhData.textures );
 		this.reset();
 

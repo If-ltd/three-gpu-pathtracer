@@ -192,7 +192,8 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 
 		// getSurfaceRecord shares the same sampleTexel, so the surface shading and
 		// the transparency raycast resolve to one textureInfo binding per pipeline
-		fns.getSurfaceRecord = getSurfaceRecordFunc( sampleTexel, fns.getUvFromChannel, fns.getColor );
+		fns.getSurfaceRecord = getSurfaceRecordFunc( sampleTexel, fns.getUvFromChannel, fns.getColor, this.hasLayeredMaterials );
+		const testOpacity = String( this.hasAlphaMaterials );
 
 		// raycast first hit, bounded by the ray's "maxDist" - 0 means unbounded
 		const currentMaterialIndex = uint().toVar( 'bvh_materialIndex' );
@@ -269,7 +270,7 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 
 							}
 
-							if ( material.transparent != 0 || material.alphaTest > 0.0 ) {
+							if ( ${ testOpacity } && ( material.transparent != 0 || material.alphaTest > 0.0 ) ) {
 
 								var opacity = ${ baseOpacityScalar };
 
@@ -381,7 +382,7 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 					${ currentMaterialIndex } = object.materialIndex;
 
 					let material = &${ storage.materials }[ object.materialIndex ];
-					if ( material.transparent == 1 ) {
+					if ( ${ testOpacity } && material.transparent == 1 ) {
 
 						${ baseOpacityScalar } = material.opacity * object.color.a;
 
@@ -571,6 +572,20 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 
 		// save the textures
 		this.textures = textures;
+
+		// Transmission is handled by the BSDF. Only cutouts and alpha blending
+		// require divergent opacity sampling during intersection.
+		const alpha = materials.some( m => m.transparent || m.alphaTest > 0 );
+		const layered = materials.some( m =>
+			m.clearcoat || m.clearcoatMap || m.clearcoatNormalMap || m.clearcoatRoughnessMap ||
+			m.sheen || m.sheenColorMap || m.sheenRoughnessMap ||
+			m.iridescence || m.iridescenceMap || m.iridescenceThicknessMap ||
+			m.anisotropy || m.anisotropyMap
+		);
+		const changed = alpha !== this.hasAlphaMaterials || layered !== this.hasLayeredMaterials;
+		this.hasAlphaMaterials = alpha;
+		this.hasLayeredMaterials = layered;
+		return changed;
 
 	}
 
