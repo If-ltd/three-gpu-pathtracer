@@ -1,4 +1,4 @@
-import { packTraversalScene } from './NativeTraversal.js';
+import { NativeTraversal, packTraversalScene } from './NativeTraversal.js';
 import { pipelineWgslTagFn } from 'three-mesh-bvh/webgpu';
 import { Box3, DataTexture, LinearFilter, Vector2, Scene, PerspectiveCamera, Color, NoToneMapping, FloatType, Timer, StorageTexture, MeshBasicNodeMaterial, Matrix4, WebGPUCoordinateSystem } from 'three/webgpu';
 import { uv, uniform, varying } from 'three/tsl';
@@ -975,21 +975,32 @@ export class WebGPUPathTracer {
 	/** Bind a persistent intersection worker to this immutable Studio scene. */
 	async connectTraversal( host ) {
 
+		if ( ! this._pathTracer.sparseAccumulation ) return null;
 		const scene = packTraversalScene( this._bvhData );
 		if ( ! scene ) return null;
 		const worker = await host.open( scene );
 		if ( ! worker ) return null;
-		this._pathTracer.setNativeTraversal( this._bvhData, worker, this._waveFrontOptions.pipelineShaders.wavefront );
+		this._pathTracer.nativeTraversal = new NativeTraversal( worker );
 		return worker.backend;
 
 	}
 
-	async renderSampleAsync( options ) {
+	async renderSampleAsync( { present = true, target = this.maxSamples } = {} ) {
 
-		this.renderSample( options );
-		const trace = this._pathTracer.pendingTrace;
-		this._pathTracer.pendingTrace = null;
-		if ( trace ) await trace();
+		const tracer = this._pathTracer;
+		if ( this.pause || ! tracer.nativeTraversal ) return this.renderSample( { present } );
+		const updated = await tracer.nativeTraversal.step( tracer, target, present );
+		if ( ! updated ) return;
+		this.pause = true;
+		try {
+
+			this.renderSample( { present } );
+
+		} finally {
+
+			this.pause = false;
+
+		}
 
 	}
 
@@ -1073,7 +1084,7 @@ export class WebGPUPathTracer {
 
 		// check if we should be in low res mode and calculate the target size
 		let { width, height } = size;
-		const lowResMode = this._resetTime < renderDelay || ( firstFrame && dynamicLowRes && minSamples !== 0 );
+		const lowResMode = ! pathTracer.nativeTraversal && ( this._resetTime < renderDelay || ( firstFrame && dynamicLowRes && minSamples !== 0 ) );
 		if ( lowResMode ) {
 
 			width = Math.ceil( lowResScale * width );

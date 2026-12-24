@@ -1,0 +1,722 @@
+// Studio supplies the resolved Three/WASM programs, bindings and dispatch
+// order. All mutable path state belongs to this device for the whole capture.
+use super::*;
+use serde::Deserialize;
+use std::collections::HashMap;
+use wgpu::{Device, Queue, TextureFormat as Format, TextureUsages as Usage};
+
+const MAX_BYTES: usize = 512 << 20;
+const STATS: u64 = 32;
+const STEPS: usize = 32;
+
+#[derive(Deserialize)]
+struct Graph {
+    resources: Vec<Resource>,
+    programs: Vec<String>,
+    commands: Vec<Command>,
+    stages: Vec<Stage>,
+    counters: usize,
+    queue: usize,
+    adaptive: bool,
+    output: usize,
+    diffuse: Option<usize>,
+}
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum Resource {
+    Uniform {
+        size: usize,
+        offset: usize,
+    },
+    Storage {
+        size: usize,
+        offset: Option<usize>,
+    },
+    Mesh,
+    Sampler {
+        wrap: [u32; 3],
+        min: u32,
+        mag: u32,
+    },
+    Texture {
+        format: String,
+        width: u32,
+        height: u32,
+        layers: u32,
+        levels: u32,
+        dimension: String,
+        array: bool,
+        storage: bool,
+        offset: Option<usize>,
+        reuse: Option<usize>,
+    },
+}
+#[derive(Deserialize)]
+struct Command {
+    program: usize,
+    groups: Vec<Vec<usize>>,
+    indirect: Option<usize>,
+    grid: Option<[u32; 3]>,
+}
+#[derive(Deserialize)]
+struct Stage {
+    begin: usize,
+    #[serde(rename = "loopStart")]
+    loop_start: usize,
+    tally: usize,
+    end: usize,
+    limit: u32,
+    slots: Vec<(usize, u64)>,
+    capacity: u32,
+}
+
+#[derive(Clone)]
+enum Binding {
+    Buffer(wgpu::Buffer),
+    Texture(wgpu::Texture, wgpu::TextureView),
+    Sampler(wgpu::Sampler),
+}
+impl Binding {
+    fn resource(&self) -> wgpu::BindingResource<'_> {
+        match self {
+            Self::Buffer(b) => b.as_entire_binding(),
+            Self::Texture(_, v) => wgpu::BindingResource::TextureView(v),
+            Self::Sampler(s) => wgpu::BindingResource::Sampler(s),
+        }
+    }
+    fn buffer(&self) -> Result<&wgpu::Buffer> {
+        if let Self::Buffer(b) = self {
+            Ok(b)
+        } else {
+            Err("Expected buffer".into())
+        }
+    }
+    fn texture(&self) -> Result<&wgpu::Texture> {
+        if let Self::Texture(t, _) = self {
+            Ok(t)
+        } else {
+            Err("Expected texture".into())
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Program {
+    pipeline: wgpu::ComputePipeline,
+    query: bool,
+    used: Vec<(usize, usize)>,
+}
+struct Gpu {
+    device: Device,
+    queue: Queue,
+    geometry: Option<(wgpu::Buffer, wgpu::Tlas)>,
+    pipelines: HashMap<String, Program>,
+}
+
+impl Gpu {
+    fn bind(&self, resource: Resource, data: &[u8], previous: &[Binding]) -> Result<Binding> {
+        let buffer = |size: usize, offset: Option<usize>, usage| -> Result<Binding> {
+            if size == 0 || size > MAX_BYTES || size % 4 != 0 {
+                return Err("Invalid WaveFront buffer".into());
+            }
+            let b = if let Some(start) = offset {
+                self.device.create_buffer_init(&BufferInitDescriptor {
+                    label: None,
+                    contents: data
+                        .get(start..start.checked_add(size).ok_or("Buffer overflow")?)
+                        .ok_or("Truncated buffer")?,
+                    usage,
+                })
+            } else {
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: None,
+                    size: size as u64,
+                    usage,
+                    mapped_at_creation: false,
+                })
+            };
+            Ok(Binding::Buffer(b))
+        };
+        match resource {
+            Resource::Mesh => Ok(Binding::Buffer(
+                self.geometry.as_ref().ok_or("Missing BLAS")?.0.clone(),
+            )),
+            Resource::Uniform { size, offset } => buffer(
+                size,
+                Some(offset),
+                BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            ),
+            Resource::Storage { size, offset } => buffer(
+                size,
+                offset,
+                BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_SRC,
+            ),
+            Resource::Sampler { wrap, min, mag } => {
+                let [u, v, w] = wrap.map(|m| match m {
+                    1000 => wgpu::AddressMode::Repeat,
+                    1002 => wgpu::AddressMode::MirrorRepeat,
+                    _ => wgpu::AddressMode::ClampToEdge,
+                });
+                let filter = |n| {
+                    if n >= 1006 {
+                        wgpu::FilterMode::Linear
+                    } else {
+                        wgpu::FilterMode::Nearest
+                    }
+                };
+                Ok(Binding::Sampler(self.device.create_sampler(
+                    &wgpu::SamplerDescriptor {
+                        address_mode_u: u,
+                        address_mode_v: v,
+                        address_mode_w: w,
+                        mag_filter: filter(mag),
+                        min_filter: filter(min),
+                        mipmap_filter: if matches!(min, 1005 | 1008) {
+                            wgpu::MipmapFilterMode::Linear
+                        } else {
+                            wgpu::MipmapFilterMode::Nearest
+                        },
+                        ..Default::default()
+                    },
+                )))
+            }
+            Resource::Texture {
+                format,
+                width,
+                height,
+                layers,
+                levels,
+                dimension,
+                array,
+                storage,
+                offset,
+                reuse,
+            } => {
+                if let Some(i) = reuse {
+                    return Ok(previous.get(i).ok_or("Missing cached texture")?.clone());
+                }
+                let format = match format.as_str() {
+                    "rgba32float" => Format::Rgba32Float,
+                    "r32uint" => Format::R32Uint,
+                    "r32float" => Format::R32Float,
+                    "rg32float" => Format::Rg32Float,
+                    "rgba16float" => Format::Rgba16Float,
+                    "rg16float" => Format::Rg16Float,
+                    "r16float" => Format::R16Float,
+                    "rgba8unorm" => Format::Rgba8Unorm,
+                    "rgba8unorm-srgb" => Format::Rgba8UnormSrgb,
+                    "rg8unorm" => Format::Rg8Unorm,
+                    "r8unorm" => Format::R8Unorm,
+                    _ => return Err(format!("Unsupported texture {format}").into()),
+                };
+                let dimension = if dimension == "3d" {
+                    wgpu::TextureDimension::D3
+                } else {
+                    wgpu::TextureDimension::D2
+                };
+                let size = wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: layers,
+                };
+                let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: None,
+                    size,
+                    mip_level_count: if storage { 1 } else { levels },
+                    sample_count: 1,
+                    dimension,
+                    format,
+                    usage: if storage {
+                        Usage::STORAGE_BINDING | Usage::COPY_SRC
+                    } else {
+                        Usage::TEXTURE_BINDING | Usage::COPY_DST
+                    },
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+                if let Some(mut start) = offset {
+                    for mip in 0..levels {
+                        let extent = size.mip_level_size(mip, dimension);
+                        let row = (extent.width * format.block_copy_size(None).unwrap())
+                            .next_multiple_of(256);
+                        let len = row as usize
+                            * extent.height as usize
+                            * extent.depth_or_array_layers as usize;
+                        let end = start.checked_add(len).ok_or("Texture overflow")?;
+                        let mut dst = texture.as_image_copy();
+                        dst.mip_level = mip;
+                        self.queue.write_texture(
+                            dst,
+                            data.get(start..end).ok_or("Missing texture data")?,
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(row),
+                                rows_per_image: Some(extent.height),
+                            },
+                            extent,
+                        );
+                        start = end;
+                    }
+                }
+                let view = texture.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: array.then_some(wgpu::TextureViewDimension::D2Array),
+                    ..Default::default()
+                });
+                Ok(Binding::Texture(texture, view))
+            }
+        }
+    }
+
+    fn pipeline(&mut self, source: String) -> Result<Program> {
+        let query = self.geometry.is_some()
+            && (source.contains("fn raycastFirstHit(") || source.contains("fn raycastShadow("));
+        if let Some(pipeline) = self.pipelines.get(&source) {
+            return Ok(pipeline.clone());
+        }
+        let code = if query {
+            query_shader(&source)?
+        } else {
+            source.clone()
+        };
+        // Naga accepts subgroup builtins via device features. Its WGSL frontend
+        // does not accept the browser's enable directive. Reflect live bindings
+        // because Three emits extra samplers for textureLoad-only textures.
+        use wgpu::naga::{
+            front::wgsl,
+            valid::{Capabilities, ValidationFlags, Validator},
+        };
+        let code = code.replace("enable subgroups;", "");
+        let ir = wgsl::parse_str(&code).map_err(|e| e.emit_to_string(&code))?;
+        let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&ir)
+            .map_err(|e| e.emit_to_string(&code))?;
+        if ir.entry_points.len() != 1 || ir.entry_points[0].name != "main" {
+            return Err("Expected one Studio compute entry point".into());
+        }
+        let entry = info.get_entry_point(0);
+        let used = ir
+            .global_variables
+            .iter()
+            .filter_map(|(id, v)| {
+                let b = v.binding.as_ref()?;
+                (!entry[id].is_empty()).then_some((b.group as usize, b.binding as usize))
+            })
+            .collect();
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Studio WaveFront"),
+                source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(ir)),
+            });
+        if pollster::block_on(scope.pop()).is_some() {
+            return Err(format!(
+                "Studio WGSL {:?}",
+                pollster::block_on(module.get_compilation_info()).messages
+            )
+            .into());
+        }
+        let pipeline = self
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: None,
+                layout: None,
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let program = Program {
+            pipeline,
+            query,
+            used,
+        };
+        self.pipelines.insert(source, program.clone());
+        Ok(program)
+    }
+}
+
+fn query_shader(source: &str) -> Result<String> {
+    let init = if source.contains("fn raycastShadow(") {
+        "initShadowCull"
+    } else {
+        "initFirstHitCull"
+    };
+    let start = source
+        .find(&format!("{init}();"))
+        .ok_or("Missing Studio ray initializer")?
+        + init.len()
+        + 3;
+    let end = source[start..]
+        .find(&format!("fn {init}("))
+        .ok_or("Missing Studio traversal boundary")?
+        + start;
+    let mut code = format!(
+        "enable wgpu_ray_query;\n{}\n{}\n{}\n@group(1) @binding(0) var studioScene: acceleration_structure;",
+        &source[..start],
+        include_str!("wavefront-query.wgsl"),
+        &source[end..]
+    );
+    if !code.contains("array< BVHNode >") {
+        return Err("Unexpected Studio BVH layout".into());
+    }
+    code = code.replace("array< BVHNode >", "array<vec4u>");
+    Ok(code)
+}
+
+struct Dispatch {
+    pipeline: wgpu::ComputePipeline,
+    groups: Vec<wgpu::BindGroup>,
+    grid: Option<[u32; 3]>,
+    indirect: Option<wgpu::Buffer>,
+}
+struct Plan {
+    resources: Vec<Binding>,
+    commands: Vec<Dispatch>,
+    stages: Vec<Stage>,
+    stage: usize,
+    started: bool,
+    active: u32,
+    counters: wgpu::Buffer,
+    queue: wgpu::Buffer,
+    stats: wgpu::Buffer,
+    planes: Vec<wgpu::Texture>,
+    frame: wgpu::Buffer,
+    adaptive: bool,
+}
+fn staging(device: &Device, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size,
+        usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+fn map(device: &Device, buffer: &wgpu::Buffer) -> Result<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    buffer
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, move |res| tx.send(res).unwrap());
+    device.poll(wgpu::PollType::wait_indefinitely())?;
+    rx.recv()??;
+    Ok(())
+}
+impl Plan {
+    fn new(gpu: &mut Gpu, graph: Graph, data: &[u8], previous: &[Binding]) -> Result<Self> {
+        if graph.stages.is_empty()
+            || graph.stages.len() > 8
+            || graph.commands.len() > 256
+            || graph.resources.len() > 1024
+            || graph.programs.len() > 64
+        {
+            return Err("Invalid graph size".into());
+        }
+        let resources = graph
+            .resources
+            .into_iter()
+            .map(|r| gpu.bind(r, data, previous))
+            .collect::<Result<Vec<_>>>()?;
+        let get = |i: usize| resources.get(i).ok_or("Invalid resource index");
+        let programs = graph
+            .programs
+            .into_iter()
+            .map(|s| gpu.pipeline(s))
+            .collect::<Result<Vec<_>>>()?;
+        if gpu.geometry.is_some() && programs.iter().filter(|p| p.query).count() != 2 {
+            return Err("Expected both Studio radiance and shadow Ray Query kernels".into());
+        }
+        let mut commands = Vec::new();
+        for cmd in graph.commands {
+            let Program {
+                pipeline,
+                query,
+                used,
+            } = programs.get(cmd.program).ok_or("Invalid program")?;
+            let mut groups = Vec::new();
+            for (i, ids) in cmd.groups.iter().enumerate() {
+                let entries = ids
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| used.contains(&(i, *j)))
+                    .map(|(j, &id)| {
+                        Ok(wgpu::BindGroupEntry {
+                            binding: j as u32,
+                            resource: get(id)?.resource(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                groups.push(gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &pipeline.get_bind_group_layout(i as u32),
+                    entries: &entries,
+                }));
+            }
+            if *query {
+                groups.push(gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &pipeline.get_bind_group_layout(1),
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: gpu.geometry.as_ref().unwrap().1.as_binding(),
+                    }],
+                }));
+            }
+            let indirect = if let Some(id) = cmd.indirect {
+                Some(get(id)?.buffer()?.clone())
+            } else {
+                None
+            };
+            commands.push(Dispatch {
+                pipeline: pipeline.clone(),
+                groups,
+                grid: cmd.grid,
+                indirect,
+            });
+        }
+        let counters = get(graph.counters)?.buffer()?.clone();
+        let queue = get(graph.queue)?.buffer()?.clone();
+        let mut planes = vec![get(graph.output)?.texture()?.clone()];
+        if let Some(i) = graph.diffuse {
+            planes.push(get(i)?.texture()?.clone())
+        }
+        let size = planes[0].size();
+        if planes
+            .iter()
+            .any(|t| t.size() != size || t.format() != Format::Rgba32Float)
+            || size.depth_or_array_layers != 1
+        {
+            return Err("Invalid output planes".into());
+        }
+        let bytes = (size.width * 16).next_multiple_of(256) as u64
+            * size.height as u64
+            * planes.len() as u64;
+        if bytes + STATS > MAX_BYTES as u64 {
+            return Err("Output too large".into());
+        }
+        for (i, stage) in graph.stages.iter().enumerate() {
+            if (i > 0 && stage.begin + 3 != stage.loop_start)
+                || !(stage.begin <= stage.loop_start
+                    && stage.loop_start < stage.tally
+                    && stage.tally < stage.end
+                    && stage.end <= commands.len())
+            {
+                return Err("Invalid stage".into());
+            }
+        }
+        Ok(Self {
+            resources,
+            commands,
+            stages: graph.stages,
+            stage: 0,
+            started: false,
+            active: size.width * size.height,
+            counters,
+            queue,
+            stats: staging(&gpu.device, STATS),
+            planes,
+            frame: staging(&gpu.device, bytes),
+            adaptive: graph.adaptive,
+        })
+    }
+    fn step(
+        &mut self,
+        gpu: &Gpu,
+        target: u32,
+        present: bool,
+        output: &mut impl Write,
+    ) -> Result<()> {
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let stage = &self.stages[self.stage];
+        let encode = |encoder: &mut wgpu::CommandEncoder,
+                      range: std::ops::Range<usize>,
+                      repeat: usize|
+         -> Result<()> {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            for _ in 0..repeat {
+                for cmd in &self.commands[range.clone()] {
+                    pass.set_pipeline(&cmd.pipeline);
+                    for (i, group) in cmd.groups.iter().enumerate() {
+                        pass.set_bind_group(i as u32, group, &[])
+                    }
+                    if let Some(b) = &cmd.indirect {
+                        pass.dispatch_workgroups_indirect(b, 0)
+                    } else {
+                        let [x, y, z] = cmd.grid.ok_or("Missing dispatch size")?;
+                        pass.dispatch_workgroups(x, y, z)
+                    }
+                }
+            }
+            Ok(())
+        };
+        if !self.started {
+            let mut start = stage.begin;
+            if self.stage > 0 {
+                // Classify and read only the active count before taking slots
+                // from the queue, exactly like Studio's _advanceAdaptiveStage.
+                start = stage.loop_start - 1;
+                encode(&mut encoder, stage.begin..start, 1)?;
+                encoder.copy_buffer_to_buffer(&self.queue, 4, &self.stats, 0, 4);
+                gpu.queue.submit([encoder.finish()]);
+                map(&gpu.device, &self.stats)?;
+                self.active = word(&self.stats.slice(..).get_mapped_range()?, 0);
+                self.stats.unmap();
+                let slots = self.active.min(stage.capacity).to_le_bytes();
+                for &(id, offset) in &stage.slots {
+                    gpu.queue.write_buffer(
+                        self.resources
+                            .get(id)
+                            .ok_or("Missing slot uniform")?
+                            .buffer()?,
+                        offset,
+                        &slots,
+                    );
+                }
+                encoder = gpu.device.create_command_encoder(&Default::default());
+            }
+            encode(&mut encoder, start..stage.loop_start, 1)?;
+            self.started = true;
+        }
+        if self.active > 0 {
+            encode(&mut encoder, stage.loop_start..stage.tally, STEPS)?;
+        }
+        encode(&mut encoder, stage.tally..stage.end, 1)?;
+        encoder.copy_buffer_to_buffer(&self.counters, 0, &self.stats, 0, 24);
+
+        gpu.queue.submit([encoder.finish()]);
+        map(&gpu.device, &self.stats)?;
+        let mut stats = [0; STATS as usize];
+        stats.copy_from_slice(&self.stats.slice(..).get_mapped_range()?);
+        self.stats.unmap();
+        let pixels = word(&stats, 4);
+        if pixels == 0 {
+            stats[..24].fill(0)
+        }
+        if self.active == 0 {
+            stats[20..24].copy_from_slice(&self.stages.last().unwrap().limit.to_le_bytes());
+        }
+        let count = word(&stats, if self.adaptive { 5 } else { 0 });
+        stats[24..28].copy_from_slice(&stage.limit.to_le_bytes());
+        if self.adaptive && count >= stage.limit && self.stage + 1 < self.stages.len() {
+            self.stage += 1;
+            self.started = false;
+        }
+        if self.adaptive && count >= self.stages.last().unwrap().limit {
+            self.active = 0;
+        }
+        stats[28..32].copy_from_slice(&self.active.to_le_bytes());
+        let send = present || count >= target;
+        let size = self.planes[0].size();
+        let row = size.width * 16;
+        let pitch = row.next_multiple_of(256);
+        let bytes = if send {
+            row * size.height * self.planes.len() as u32
+        } else {
+            0
+        };
+        output.write_all(&(STATS as u32 + bytes).to_le_bytes())?;
+        output.write_all(&stats)?;
+        if send {
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            for (i, plane) in self.planes.iter().enumerate() {
+                encoder.copy_texture_to_buffer(
+                    plane.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &self.frame,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: i as u64 * pitch as u64 * size.height as u64,
+                            bytes_per_row: Some(pitch),
+                            rows_per_image: None,
+                        },
+                    },
+                    size,
+                );
+            }
+            gpu.queue.submit([encoder.finish()]);
+            map(&gpu.device, &self.frame)?;
+            {
+                let mapped = self.frame.slice(..).get_mapped_range()?;
+                if pitch == row {
+                    output.write_all(&mapped)?
+                } else {
+                    for line in mapped.chunks_exact(pitch as usize) {
+                        output.write_all(&line[..row as usize])?
+                    }
+                }
+            }
+            self.frame.unmap();
+        }
+        output.flush()?;
+        Ok(())
+    }
+}
+
+pub fn run(
+    adapter: &wgpu::Adapter,
+    vertices: Vec<u8>,
+    rt: bool,
+    mut input: impl Read,
+    mut output: impl Write,
+) -> Result<()> {
+    let mut desc = wgpu::DeviceDescriptor::default();
+    desc.required_features = adapter.features()
+        & (wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+            | wgpu::Features::FLOAT32_FILTERABLE
+            | wgpu::Features::SUBGROUP);
+    desc.required_limits = adapter.limits();
+    if rt {
+        desc.required_features |= wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+        // SAFETY: selected only on adapters supporting this opt-in feature.
+        desc.experimental_features = unsafe { wgpu::ExperimentalFeatures::enabled() };
+    }
+    let (device, queue) = pollster::block_on(adapter.request_device(&desc))?;
+    let geometry = rt.then(|| {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let mesh = device.create_buffer_init(&BufferInitDescriptor {
+            label: None,
+            contents: &vertices,
+            usage: BufferUsages::STORAGE | BufferUsages::BLAS_INPUT,
+        });
+        let tlas = build_as(
+            &device,
+            &mut encoder,
+            &mesh,
+            16,
+            wgpu::AccelerationStructureGeometryFlags::empty(),
+        );
+        queue.submit([encoder.finish()]);
+        (mesh, tlas)
+    });
+    drop(vertices);
+    let mut gpu = Gpu {
+        device,
+        queue,
+        geometry,
+        pipelines: HashMap::new(),
+    };
+    output.write_all(&[if rt { 2 } else { 1 }])?;
+    output.flush()?;
+    let mut plan: Option<Plan> = None;
+    let mut header = [0; 16];
+    while input.read(&mut header[..1])? != 0 {
+        input.read_exact(&mut header[1..])?;
+        let len = word(&header, 0) as usize;
+        let json = word(&header, 1) as usize;
+        if len > MAX_BYTES || json > len {
+            return Err("Invalid graph bytes".into());
+        }
+        if len > 0 {
+            let mut data = vec![0; len];
+            input.read_exact(&mut data)?;
+            let graph = serde_json::from_slice::<Graph>(&data[..json])?;
+            let old = plan.take().map(|p| p.resources).unwrap_or_default();
+            plan = Some(Plan::new(&mut gpu, graph, &data[json..], &old)?);
+        }
+        plan.as_mut().ok_or("Missing WaveFront graph")?.step(
+            &gpu,
+            word(&header, 2),
+            word(&header, 3) != 0,
+            &mut output,
+        )?;
+    }
+    Ok(())
+}

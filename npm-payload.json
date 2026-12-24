@@ -15,6 +15,8 @@
   "native/src/query.wgsl",
   "native/src/selection.rs",
   "native/src/visit-bvh.wgsl",
+  "native/src/wavefront-query.wgsl",
+  "native/src/wavefront.rs",
   "package.json",
   "src/core/PathTracingRenderer.js",
   "src/core/PathTracingSceneGenerator.js",

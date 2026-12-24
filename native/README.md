@@ -1,17 +1,26 @@
 # Native wgpu offline renderer
 
-## Studio intersection worker
+## Studio WaveFront worker
 
-Studio uses `auto --candidates` with the WaveFront integrator. The native worker
-receives world triangles once, then batches of continuation and shadow rays.
-Both native backends return linked candidate lists keyed by Studio transform
-slot and triangle ID. Vulkan uses a non-opaque BLAS and enumerates intersections
-without committing a nearest hit. Studio applies its existing local triangle,
-visibility, side, texture and alpha tests before selecting a surface or blocker.
-Its material logic, sampling, lighting, diffuse output and denoiser run unchanged.
-A full pool fails the request rather than dropping layers. Readback, pipe transfer
-and upload on each batch can outweigh traversal savings. Scenes are immutable
-until disposal. Other capable adapters outside the Windows RTX and Apple M1/M2
+ERP uses `auto --wavefront`. Three resolves the Studio WASM/TSL programs and
+bindings for the current camera. The worker compiles these WGSL programs and
+executes path initialization, logic, materials, primary and shadow traversal,
+adaptive classification, sample reduction and accumulation on one wgpu device.
+Software uses the Studio BVH and compact triangle buffers. Ray Query uses
+non-opaque geometry and replaces just the two BVH walks. Every candidate passes
+through the same Studio local triangle, side, opacity and shadow tests.
+
+The scene handshake supplies world-space triangles with object and triangle
+IDs. Each request has four little-endian u32 fields (payload length, JSON
+length, requested samples, present flag). A new capture supplies the graph
+and packed resources. Subsequent requests have no payload. A reply contains
+the byte length, six Studio counters, stage and active pixel count, then
+optional tightly packed linear RGBA32F color and diffuse planes. The client
+presents and denoises those planes. Do not expose this shader interface to
+untrusted origins. The graph depends on the pinned Three binding ABI.
+
+The `--candidates` protocol is retained for isolated traversal tests and
+adapter timing. Other capable adapters outside the Windows RTX and Apple M1/M2
 rules compare three timings per backend after warmup on 4096 centroid rays.
 Run `node --test native/candidates.test.js` after a release build.
 
@@ -21,7 +30,7 @@ This experimental Three.js renderer runs complete paths on one native device.
 Rust owns acceleration structures, buffers, compute passes, accumulation and
 optional filtering. A Node session uploads one immutable scene, sends a small
 camera and sampling block for each view, and reads one linear RGBA32F frame.
-The standalone protocol and shader are separate from the ERP intersection worker.
+The standalone protocol and shader are separate from the ERP WaveFront worker.
 Standard browsers retain the Studio WebGPU pipeline.
 
 ## Run

@@ -1,4 +1,3 @@
-import { candidateRaycast } from '../NativeTraversal.js';
 import { pipelineWgslTagFn } from 'three-mesh-bvh/webgpu';
 import { BackSide, FrontSide, DoubleSide, BufferAttribute, BufferGeometry, StorageBufferAttribute, StructTypeNode, Vector4, SkinnedMesh, RepeatWrapping, ClampToEdgeWrapping, MirroredRepeatWrapping, NearestFilter } from 'three/webgpu';
 import { BVHComputeData, intersectRayTriangle, bvhNodeBoundsStruct, bvhNodeStruct, rayStruct, wgslTagFn } from 'three-mesh-bvh/webgpu';
@@ -431,13 +430,6 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 
 				}
 			`,
-		};
-
-		this.bindCandidates = hits => {
-
-			fns.raycastFirstHit = candidateRaycast( raycastOptions, hits, false, baseOpacityScalar, isShadowRay );
-			fns.raycastShadow = candidateRaycast( raycastOptions, hits, true, baseOpacityScalar, isShadowRay );
-
 		};
 
 		fns.raycastFirstHit = this.getShapecastFn( {

@@ -60,6 +60,9 @@ pub fn run(backend: &str) -> Result<()> {
             measure(true)? < measure(false)?
         }
     };
+    if std::env::args().nth(2).as_deref() == Some("--wavefront") {
+        return wavefront::run(&adapter, vertices, rt, input, output);
+    }
     let mut engine = Engine::new(&adapter, vertices, rt)?;
     output.write_all(&[if rt { 2 } else { 1 }])?;
     output.flush()?;

@@ -214,10 +214,10 @@ export class WebGPUPathTracer {
 	prepareAsync(): Promise<void>;
 	connectTraversal( host: { open( scene: Uint8Array ): Promise<{
 		backend: 'bvh' | 'ray-query';
-		trace( packet: Uint8Array ): Promise<Uint8Array>;
+		render( packet: Uint8Array ): Promise<Uint8Array>;
 		close(): void;
 	} | null> } ): Promise<'bvh' | 'ray-query' | null>;
-	renderSampleAsync( options?: { present?: boolean } ): Promise<void>;
+	renderSampleAsync( options?: { present?: boolean; target?: number } ): Promise<void>;
 	renderSample( options?: { present?: boolean } ): void;
 	renderDebugBounds( options?: DebugBoundsOptions ): void;
 	renderTextureAtlas( layer?: number ): void;

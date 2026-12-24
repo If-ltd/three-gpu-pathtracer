@@ -1,6 +1,4 @@
-import { Matrix4, StorageBufferAttribute, Vector3 } from 'three/webgpu';
-import { storage } from 'three/tsl';
-import { rayStruct, wgslTagFn } from 'three-mesh-bvh/webgpu';
+import { Matrix4, Vector3 } from 'three/webgpu';
 
 // Read the same instance/cluster ranges as the Studio TLAS. In particular two
 // coincident, oppositely printed surfaces are distinct object/triangle pairs.
@@ -64,34 +62,190 @@ export function packTraversalScene( data ) {
 
 }
 
-// The worker produces linked candidate lists, not shaded pixels. A candidate
-// must still pass the exact same local triangle, side, alpha and visibility
-// checks as an ordinary Studio BVH leaf. No nearest-only shortcut for shadows.
-export function candidateRaycast( options, hits, shadow, opacity, shadowFlag ) {
+// Capture Three's resolved programs and binding order synchronously. Textures
+// (including GPU-generated atlases) are copied once per version, never per ray.
+const texelSizes = { r8unorm: 1, rg8unorm: 2, rgba8unorm: 4, 'rgba8unorm-srgb': 4,
+	r16float: 2, rg16float: 4, rgba16float: 8, r32float: 4, rg32float: 8, rgba32float: 16, r32uint: 4 };
 
-	const { resultStruct, transformShapeFn, intersectRangeFn, transformResultFn, resetShapeFn } = options;
-	const fn = wgslTagFn`
-		fn filterCandidates( ray: ${ rayStruct }, result: ptr<function, ${ resultStruct }>, index: u32 ) -> bool {
-			${ shadowFlag } = ${ String( shadow ) };
-			let words = &${ hits };
-			var link = words[ 2u + index + select( 0u, words[ 1 ], ${ String( shadow ) } ) ];
-			while ( link != 0u ) {
-				let object = words[ link + 3u ];
-				let triangle = words[ link + 4u ];
-				link = words[ link + 2u ];
-				var local = ray;
-				${ transformShapeFn }( &local, object );
-				if ( ${ opacity } != 0.0 && ${ intersectRangeFn }( local, triangle, 1u, result ) ) {
-					${ transformResultFn }( result, object );
-					if ( ${ String( shadow ) } ) { return true; }
-				}
-				${ resetShapeFn }( object );
-			}
-			return result.didHit;
+async function readTexture( device, texture ) {
+
+	const bytes = texelSizes[ texture.format ];
+	if ( ! bytes ) throw new Error( 'Unsupported WaveFront texture ' + texture.format );
+	const encoder = device.createCommandEncoder();
+	const levels = [];
+	let size = 0;
+	for ( let mipLevel = 0; mipLevel < texture.mipLevelCount; mipLevel ++ ) {
+
+		const width = Math.max( 1, texture.width >> mipLevel );
+		const height = Math.max( 1, texture.height >> mipLevel );
+		const layers = Math.max( 1, texture.depthOrArrayLayers >> ( texture.dimension === '3d' ? mipLevel : 0 ) );
+		const bytesPerRow = Math.ceil( width * bytes / 256 ) * 256;
+		levels.push( { mipLevel, width, height, layers, bytesPerRow, offset: size } );
+		size += bytesPerRow * height * layers;
+
+	}
+	const buffer = device.createBuffer( { size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ } );
+	try {
+
+		for ( const { mipLevel, width, height, layers, bytesPerRow, offset } of levels ) {
+
+			encoder.copyTextureToBuffer( { texture, mipLevel }, { buffer, bytesPerRow, offset, rowsPerImage: height }, [ width, height, layers ] );
+
 		}
-	`;
-	fn.outputType = resultStruct;
-	return fn;
+		device.queue.submit( [ encoder.finish() ] );
+		await buffer.mapAsync( GPUMapMode.READ );
+		return new Uint8Array( buffer.getMappedRange().slice( 0 ) );
+
+	} finally {
+
+		buffer.destroy();
+
+	}
+
+}
+
+function record( tracer, cache, query ) {
+
+	const backend = tracer.renderer.backend;
+	const resources = [], programs = [], commands = [], stages = [], uploads = [];
+	const ids = new Map();
+	const nextCache = new Map();
+	// Record the actual packed uniform locations. The active queue can be
+	// smaller than the pool after adaptive classification.
+	const slotNodes = new Set( [ tracer.resetSlotsKernel.uniformNodes.end, tracer.logicKernel.uniformNodes.rayCount,
+		tracer.materialKernel.uniformNodes.rayCount, tracer.materialQueueKernel.uniformNodes.rayCount ] );
+	let slots = [];
+	function add( descriptor, key, data ) {
+
+		const id = resources.push( descriptor ) - 1;
+		if ( key ) ids.set( key, id );
+		if ( data ) uploads.push( { descriptor, data } );
+		return id;
+
+	}
+	function bind( b ) {
+
+		if ( b.isUniformBuffer ) {
+
+			const a = b.buffer;
+			for ( const u of b.uniforms ?? [] ) {
+
+				if ( slotNodes.has( u.nodeUniform?.node ) ) slots.push( [ resources.length, u.offset * 4 ] );
+
+			}
+			return add( { kind: 'uniform', size: a.byteLength }, null,
+				new Uint8Array( a.buffer ?? a, a.byteOffset, a.byteLength ).slice() );
+
+		}
+		if ( b.isStorageBuffer ) {
+
+			const a = b.attribute;
+			if ( ids.has( a ) ) return ids.get( a );
+			if ( query && b.name === 'StorageBuffer_bvh_nodes' ) return add( { kind: 'mesh' }, a );
+			const bytes = new Uint8Array( a.array.buffer, a.array.byteOffset, a.array.byteLength );
+			const data = new Uint32Array( bytes.buffer, bytes.byteOffset, bytes.length / 4 ).some( x => x !== 0 ) ? bytes : null;
+			return add( { kind: 'storage', size: bytes.length }, a, data );
+
+		}
+		const t = b.texture;
+		if ( b.isSampledTexture ) {
+
+			if ( ids.has( t ) ) return ids.get( t );
+			const gpu = backend.get( t ).texture;
+			const { format, width, height, depthOrArrayLayers: layers, mipLevelCount: levels, dimension } = gpu;
+			const storage = b.store === true;
+			const previous = cache.get( gpu );
+			const reuse = ! storage && previous?.version === t.version ? previous.id : null;
+			const id = add( { kind: 'texture', format, width, height, layers, levels, dimension,
+				array: t.isArrayTexture === true || t.isDataArrayTexture === true || ( dimension === '2d' && layers > 1 ), storage, reuse }, t,
+				storage || reuse !== null ? null : () => readTexture( backend.device, gpu ) );
+			nextCache.set( gpu, { id, version: t.version } );
+			return id;
+
+		}
+		if ( ! b.isSampler ) throw new Error( 'Unsupported WaveFront binding ' + b.name );
+		return add( { kind: 'sampler', wrap: [ t.wrapS, t.wrapT, t.wrapR ?? 1001 ], min: t.minFilter, mag: t.magFilter } );
+
+	}
+	const compute = backend.compute;
+	let loopStart = - 1;
+	backend.compute = ( group, node, bindings, pipeline, size ) => {
+
+		if ( node === tracer.logicKernel.kernel ) loopStart = commands.length;
+		const code = pipeline.computeProgram.code;
+		let program = programs.indexOf( code );
+		if ( program < 0 ) program = programs.push( code ) - 1;
+		const groups = bindings.map( group => group.bindings.map( bind ) );
+		const dispatch = size ?? node.dispatchSize;
+		const indirect = dispatch.isIndirectStorageBufferAttribute ? ids.get( dispatch ) : null;
+		if ( indirect === undefined ) throw new Error( 'Unbound indirect dispatch' );
+		commands.push( { program, groups, indirect, grid: indirect === null ? [ dispatch[ 0 ], dispatch[ 1 ] ?? 1, dispatch[ 2 ] ?? 1 ] : null } );
+
+	};
+	try {
+
+		tracer.rayCount = 0;
+		const task = tracer.createRenderTask();
+		let begin = 0;
+		for ( ;; ) {
+
+			task.next();
+			if ( loopStart < begin ) throw new Error( 'Missing WaveFront logic pass' );
+			const tally = commands.length;
+			tracer._tallySamples();
+			const limit = tracer.adaptiveStage;
+			if ( begin && slots.length < 3 ) throw new Error( 'Missing adaptive pool bindings' );
+			stages.push( { begin, loopStart, tally, end: commands.length, limit, slots, capacity: tracer.rayCount } );
+			slots = [];
+			if ( ! tracer.adaptiveSampling || limit >= tracer.maxSamples ) break;
+			begin = commands.length;
+			tracer._queueAdaptivePixels();
+			tracer.adaptiveStage = Math.min( tracer.maxSamples, limit * 2 );
+			tracer.rayCount = 0;
+			tracer._applyBudget( tracer.outputTarget.width * tracer.outputTarget.height );
+
+		}
+
+	} finally {
+
+		backend.compute = compute;
+
+	}
+	const graph = { resources, programs, commands, stages, counters: ids.get( tracer.sampleCountersStorage ),
+		queue: ids.get( tracer.pixelQueue ), adaptive: tracer.adaptiveSampling, output: ids.get( tracer.outputTarget ),
+		diffuse: tracer.captureDiffuse ? ids.get( tracer.diffuseTarget ) : null };
+	return { graph, uploads, nextCache };
+
+}
+
+async function encode( plan, target, present ) {
+
+	let size = 0;
+	const chunks = [];
+	if ( plan ) {
+
+		for ( const { descriptor, data } of plan.uploads ) {
+
+			const bytes = typeof data === 'function' ? await data() : data;
+			descriptor.offset = size;
+			size += bytes.length;
+			chunks.push( bytes );
+
+		}
+
+	}
+	const json = plan ? new TextEncoder().encode( JSON.stringify( plan.graph ) ) : new Uint8Array();
+	const packet = new Uint8Array( 16 + json.length + size );
+	new Uint32Array( packet.buffer, 0, 4 ).set( [ packet.length - 16, json.length, target, Number( present ) ] );
+	packet.set( json, 16 );
+	let offset = 16 + json.length;
+	for ( const bytes of chunks ) {
+
+		packet.set( bytes, offset );
+		offset += bytes.length;
+
+	}
+	return packet;
 
 }
 
@@ -100,45 +254,50 @@ export class NativeTraversal {
 	constructor( worker ) {
 
 		this.worker = worker;
-		// Two queues of 65536 slots and a shared pool of eight 3-word nodes per slot.
-		this.attribute = new StorageBufferAttribute( new Uint32Array( 2 + 2 * 65536 * 25 ), 1 );
-		this.hits = storage( this.attribute, 'uint' ).toReadOnly();
+		this.cache = new Map();
+		this.reset();
 
 	}
 
-	async trace( renderer, primary, shadow, count ) {
+	reset() {
 
-		const read = async queue => new Uint32Array( await renderer.getArrayBufferAsync( queue, null, 0, count * 48 ) );
-		const [ a, b ] = await Promise.all( [ read( primary ), read( shadow ) ] );
-		const total = a[ 0 ] + b[ 0 ];
-		if ( total === 0 ) return;
-		if ( a[ 0 ] > count || b[ 0 ] > count ) throw new Error( 'Studio ray queue overflow' );
-		const packet = new Uint32Array( 4 + total * 8 );
-		packet[ 0 ] = total;
-		let offset = 4;
-		for ( const queue of [ a, b ] ) {
+		this.limit = null;
+		this.counts = { min: 0, max: 0, avg: 0 };
 
-			for ( let i = 0; i < queue[ 0 ]; i ++ ) {
+	}
 
-				packet.set( queue.subarray( i * 12 + 4, i * 12 + 12 ), offset );
-				offset += 8;
+	async step( tracer, target, present ) {
 
-			}
+		const generation = tracer._adaptiveGeneration;
+		const plan = this.limit === tracer.maxSamples ? null : record( tracer, this.cache, this.worker.backend === 'ray-query' );
+		const packet = await encode( plan, target, present );
+		const frame = await this.worker.render( packet );
+		if ( plan ) this.cache = plan.nextCache;
+		if ( generation !== tracer._adaptiveGeneration ) return false;
+		this.limit = tracer.maxSamples;
+		const [ min, max, lo, hi, pixels, convergedMin, adaptiveStage, activePixels ] = new Uint32Array( frame.buffer, frame.byteOffset, 8 );
+		this.counts = { min, max, avg: pixels ? ( hi * 4294967296 + lo ) / pixels : 0,
+			...( tracer.adaptiveSampling ? { convergedMin, adaptiveStage, activePixels } : {} ) };
+		if ( frame.length === 32 ) return false;
+		const backend = tracer.renderer.backend;
+		const { width, height } = tracer.outputTarget;
+		const planes = tracer.captureDiffuse ? [ tracer.outputTarget, tracer.diffuseTarget ] : [ tracer.outputTarget ];
+		const bytes = width * height * 16;
+		if ( frame.length !== 32 + planes.length * bytes ) throw new Error( 'Invalid WaveFront frame' );
+		for ( const [ i, plane ] of planes.entries() ) {
+
+			backend.device.queue.writeTexture( { texture: backend.get( plane ).texture }, frame,
+				{ offset: 32 + i * bytes, bytesPerRow: width * 16 }, [ width, height ] );
 
 		}
-		const bytes = await this.worker.trace( new Uint8Array( packet.buffer ) );
-		const words = new Uint32Array( bytes.buffer, bytes.byteOffset, bytes.byteLength / 4 );
-		words[ 1 ] = a[ 0 ];
-		this.attribute.array.set( words );
-		this.attribute.addUpdateRange( 0, words.length );
-		this.attribute.needsUpdate = true;
+		return true;
 
 	}
 
 	dispose() {
 
+		this.cache.clear();
 		this.worker.close();
-		this.attribute.dispose();
 
 	}
 

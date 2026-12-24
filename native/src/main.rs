@@ -5,6 +5,7 @@ use wgpu::{AccelerationStructureFlags, AccelerationStructureUpdateMode, BufferUs
 mod bvh;
 mod candidates;
 mod selection;
+mod wavefront;
 use selection::Selection;
 use std::time::{Duration, Instant};
 
@@ -74,7 +75,10 @@ fn word(block: &[u8], i: usize) -> u32 {
 
 fn main() -> Result<()> {
     let backend = std::env::args().nth(1).unwrap_or_else(|| "auto".into());
-    if std::env::args().nth(2).as_deref() == Some("--candidates") {
+    if matches!(
+        std::env::args().nth(2).as_deref(),
+        Some("--candidates" | "--wavefront")
+    ) {
         return candidates::run(&backend);
     }
     let session = std::env::args().nth(2).as_deref() == Some("--session");
