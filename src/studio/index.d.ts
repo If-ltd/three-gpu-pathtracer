@@ -219,6 +219,14 @@ export class WebGPUPathTracer {
 		close(): void;
 	} | null> } ): Promise<'bvh' | 'ray-query' | null>;
 	readonly camera: Camera;
+	readonly nativeTiming?: {
+		api: 'metal' | 'vulkan' | 'other';
+		packetMs: number;
+		warmupWaitMs: number;
+		roundTripMs: number;
+		planMs: number;
+		stepMs: number;
+	};
 	readonly nativeDenoiseMs?: number;
 	takeNativePixels(): { base: Float32Array; irradiance: Float32Array; packed: { base: Uint16Array; irradiance: Uint16Array } } | null | undefined;
 	prepareNativeOidn( guides: readonly [ Texture, Texture ],

@@ -14,6 +14,14 @@ pub fn run(backend: &str) -> Result<()> {
         0
     };
     let vertices = read_geometry(&mut input)?;
+    #[cfg(target_os = "macos")]
+    let instance = {
+        // Both software traversal and Ray Query must use the same Metal adapter.
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::METAL;
+        wgpu::Instance::new(descriptor)
+    };
+    #[cfg(not(target_os = "macos"))]
     let instance = wgpu::Instance::default();
     let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,

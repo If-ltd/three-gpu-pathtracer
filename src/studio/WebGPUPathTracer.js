@@ -999,6 +999,8 @@ export class WebGPUPathTracer {
 
 	}
 
+	get nativeTiming() { return this._pathTracer.nativeTraversal?.timing; }
+
 	get nativeDenoiseMs() { return this._pathTracer.nativeTraversal?.filterMs; }
 
 	takeNativePixels() {

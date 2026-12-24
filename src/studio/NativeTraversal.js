@@ -301,6 +301,7 @@ export class NativeTraversal {
 		this.limit = null;
 		this.pixels = null;
 		this.filterMs = 0;
+		this.timing = { api: 'other', packetMs: 0, warmupWaitMs: 0, roundTripMs: 0, planMs: 0, stepMs: 0 };
 		this.counts = { min: 0, max: 0, avg: 0 };
 
 	}
@@ -348,6 +349,8 @@ export class NativeTraversal {
 	async step( tracer, target, present, lightingAt ) {
 
 		const generation = tracer._adaptiveGeneration;
+		const timing = this.timing;
+		const started = performance.now();
 		const plan = this.limit === tracer.maxSamples ? null : record( tracer, this.cache, this.worker.backend === 'ray-query', this.scene );
 		// A paused denoiser can consume the already uploaded final planes.
 		if ( ! plan && target > 0 && ( this.counts.convergedMin ?? this.counts.min ) >= target ) return true;
@@ -374,16 +377,33 @@ export class NativeTraversal {
 			plan.uploads.push( ...this.filter.uploads );
 
 		}
-		const packet = await encode( plan, target, lightingAt ?? ( ! this.filter && present ), geometry );
+		const request = lightingAt ?? ( ! this.filter && present );
+		if ( plan ) plan.graph.timing = true;
+		// Continuations have no uploads. Submit them before returning control to
+		// the renderer so it can composite an independent preview concurrently.
+		const packet = plan ? await encode( plan, target, request, geometry ) :
+			new Uint8Array( new Uint32Array( [ 0, 0, target, Number( request ) ] ).buffer );
+		const encoded = performance.now();
+		timing.packetMs += encoded - started;
 		if ( this.warmup ) {
 
 			const [ result ] = await this.warmup;
 			this.warmup = null;
+			timing.warmupWaitMs += performance.now() - encoded;
 			if ( result.status === 'rejected' ) throw result.reason;
 			if ( result.value.length !== 32 ) throw new Error( 'Invalid Metal warm-up response' );
 
 		}
-		const frame = await this.worker.render( packet );
+		const submitted = performance.now();
+		const response = await this.worker.render( packet );
+		timing.roundTripMs += performance.now() - submitted;
+		const frame = response.subarray( 0, - 16 );
+		const trailer = new DataView( response.buffer, response.byteOffset + frame.length, 16 );
+		if ( frame.length < 32 || trailer.getUint32( 0 ) !== 0x54494d45 ) throw new Error( 'Missing WaveFront TIME trailer' );
+		const api = trailer.getUint32( 4, true );
+		timing.api = api === 1 ? 'metal' : api === 2 ? 'vulkan' : 'other';
+		timing.planMs += trailer.getFloat32( 8, true );
+		timing.stepMs += trailer.getFloat32( 12, true );
 		if ( plan ) {
 
 			this.cache = plan.nextCache;

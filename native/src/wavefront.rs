@@ -15,6 +15,8 @@ const STEPS: usize = 32;
 
 #[derive(Deserialize)]
 struct Graph {
+    #[serde(default)]
+    timing: bool,
     oidn: Option<oidn::FilterGraph>,
     #[serde(rename = "oidnUpdate")]
     oidn_update: Option<oidn::View>,
@@ -622,6 +624,7 @@ impl LightingPreview {
 }
 
 struct Plan {
+    timing: bool,
     filter: Option<oidn::Filter>,
     programs: Vec<Program>,
     preview: Option<LightingPreview>,
@@ -810,6 +813,7 @@ impl Plan {
             planes,
             frame: staging(&gpu.device, bytes),
             adaptive: graph.adaptive,
+            timing: graph.timing,
         })
     }
     fn step(
@@ -818,6 +822,7 @@ impl Plan {
         mut profile: Option<&mut wavefront_profile::Profile>,
         target: u32,
         request: u32,
+        plan_ms: f32,
         output: &mut impl Write,
     ) -> Result<()> {
         let group_start = Instant::now();
@@ -975,7 +980,7 @@ impl Plan {
             let filtered = self.filter.as_ref().is_some_and(|f| {
                 compact || (count >= target && (self.planes.len() == 1 || target == f.samples))
             });
-            let extra = if filtered { 16 } else { 0 };
+            let extra = 16 * (u32::from(filtered) + u32::from(self.timing));
             output.write_all(&(STATS as u32 + bytes + extra).to_le_bytes())?;
             output.write_all(&stats)?;
             let filter_start = Instant::now();
@@ -1041,6 +1046,20 @@ impl Plan {
                     }
                 }
                 self.frame.unmap();
+            }
+            // Keep counts and frame payloads aligned. Step time includes writes
+            // to the pipe, but excludes graph creation and the final flush.
+            if self.timing {
+                let step_ms = group_start.elapsed().as_secs_f32() * 1000.0;
+                let backend = match gpu.device.adapter_info().backend {
+                    wgpu::Backend::Metal => 1u32,
+                    wgpu::Backend::Vulkan => 2,
+                    _ => 0,
+                };
+                output.write_all(b"TIME")?;
+                output.write_all(&backend.to_le_bytes())?;
+                output.write_all(&plan_ms.to_le_bytes())?;
+                output.write_all(&step_ms.to_le_bytes())?;
             }
             output.flush()?;
             if let Some(p) = profile {
@@ -1160,6 +1179,7 @@ pub fn run(
         if len > MAX_BYTES || json > len {
             return Err("Invalid graph bytes".into());
         }
+        let mut plan_ms = 0.0;
         if len > 0 {
             let mut data = vec![0; len];
             input.read_exact(&mut data)?;
@@ -1178,6 +1198,7 @@ pub fn run(
                 output.flush()?;
                 continue;
             }
+            let plan_start = Instant::now();
             let graph = serde_json::from_slice::<Graph>(&data[..json])?;
             let data = &data[json..];
             if let Some(offset) = graph.geometry {
@@ -1199,6 +1220,7 @@ pub fn run(
                 data,
                 session.plan.take(),
             )?);
+            plan_ms = plan_start.elapsed().as_secs_f32() * 1000.0;
         }
         let session = sessions.get_mut(&id).ok_or("Unknown session")?;
         if let Some(p) = &mut profile {
@@ -1213,6 +1235,7 @@ pub fn run(
                 profile.as_mut(),
                 word(&header, 2),
                 word(&header, 3),
+                plan_ms,
                 &mut output,
             )?;
     }
