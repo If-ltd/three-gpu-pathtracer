@@ -985,11 +985,12 @@ export class WebGPUPathTracer {
 
 	}
 
-	async renderSampleAsync( { present = true, target = this.maxSamples } = {} ) {
+	async renderSampleAsync( { present = true, target = this.maxSamples, lightingAt } = {} ) {
 
 		const tracer = this._pathTracer;
 		if ( this.pause || ! tracer.nativeTraversal ) return this.renderSample( { present } );
-		const updated = await tracer.nativeTraversal.step( tracer, target, present );
+		const updated = await tracer.nativeTraversal.step( tracer, target, present, lightingAt );
+		if ( typeof updated === 'object' ) return updated;
 		if ( ! updated ) return;
 		this.pause = true;
 		try {

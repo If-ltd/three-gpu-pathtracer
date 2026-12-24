@@ -6,6 +6,7 @@ mod bvh;
 mod candidates;
 mod selection;
 mod wavefront;
+mod wavefront_profile;
 use selection::Selection;
 use std::time::{Duration, Instant};
 

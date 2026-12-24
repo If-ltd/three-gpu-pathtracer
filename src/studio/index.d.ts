@@ -105,6 +105,7 @@ export interface OIDNDenoiserOptions {
 export class OIDNDenoiser {
 
 	constructor( options: OIDNDenoiserOptions );
+	preload(): Promise<unknown>;
 
 	initUNetFromURL: Function;
 	auxWeightsUrl: string;
@@ -217,7 +218,7 @@ export class WebGPUPathTracer {
 		render( packet: Uint8Array ): Promise<Uint8Array>;
 		close(): void;
 	} | null> } ): Promise<'bvh' | 'ray-query' | null>;
-	renderSampleAsync( options?: { present?: boolean; target?: number } ): Promise<void>;
+	renderSampleAsync( options?: { present?: boolean; target?: number; lightingAt?: number } ): Promise<void | { base: Uint16Array; irradiance: Uint16Array }>;
 	renderSample( options?: { present?: boolean } ): void;
 	renderDebugBounds( options?: DebugBoundsOptions ): void;
 	renderTextureAtlas( layer?: number ): void;

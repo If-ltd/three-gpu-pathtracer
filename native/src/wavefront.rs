@@ -13,6 +13,8 @@ const STEPS: usize = 32;
 struct Graph {
     resources: Vec<Resource>,
     programs: Vec<String>,
+    #[serde(default)]
+    labels: Vec<String>,
     commands: Vec<Command>,
     stages: Vec<Stage>,
     counters: usize,
@@ -365,12 +367,80 @@ fn query_shader(source: &str) -> Result<String> {
 }
 
 struct Dispatch {
+    program: usize,
     pipeline: wgpu::ComputePipeline,
     groups: Vec<wgpu::BindGroup>,
     grid: Option<[u32; 3]>,
     indirect: Option<wgpu::Buffer>,
 }
+struct LightingPreview {
+    pipeline: wgpu::ComputePipeline,
+    group: wgpu::BindGroup,
+    packed: wgpu::Buffer,
+}
+impl LightingPreview {
+    fn new(device: &Device, planes: &[wgpu::Texture], bytes: u32) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Lighting preview"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("lighting-preview.wgsl").into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("Pack lighting"),
+            layout: None,
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let packed = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: bytes.into(),
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let view = |i: usize| planes[i].create_view(&Default::default());
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view(0)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view(1)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: packed.as_entire_binding(),
+                },
+            ],
+        });
+        Self {
+            pipeline,
+            group,
+            packed,
+        }
+    }
+    fn encode(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &wgpu::Buffer,
+        size: wgpu::Extent3d,
+    ) {
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.group, &[]);
+            pass.dispatch_workgroups(size.width.div_ceil(8), size.height.div_ceil(8), 1);
+        }
+        encoder.copy_buffer_to_buffer(&self.packed, 0, frame, 0, self.packed.size());
+    }
+}
+
 struct Plan {
+    preview: Option<LightingPreview>,
     resources: Vec<Binding>,
     commands: Vec<Dispatch>,
     stages: Vec<Stage>,
@@ -392,7 +462,7 @@ fn staging(device: &Device, size: u64) -> wgpu::Buffer {
         mapped_at_creation: false,
     })
 }
-fn map(device: &Device, buffer: &wgpu::Buffer) -> Result<()> {
+pub(super) fn map(device: &Device, buffer: &wgpu::Buffer) -> Result<()> {
     let (tx, rx) = std::sync::mpsc::channel();
     buffer
         .slice(..)
@@ -467,6 +537,7 @@ impl Plan {
                 None
             };
             commands.push(Dispatch {
+                program: cmd.program,
                 pipeline: pipeline.clone(),
                 groups,
                 grid: cmd.grid,
@@ -504,6 +575,7 @@ impl Plan {
             }
         }
         Ok(Self {
+            preview: None,
             resources,
             commands,
             stages: graph.stages,
@@ -521,13 +593,16 @@ impl Plan {
     fn step(
         &mut self,
         gpu: &Gpu,
+        mut profile: Option<&mut wavefront_profile::Profile>,
         target: u32,
-        present: bool,
+        request: u32,
         output: &mut impl Write,
     ) -> Result<()> {
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let started = Instant::now();
         let stage = &self.stages[self.stage];
-        let encode = |encoder: &mut wgpu::CommandEncoder,
+        let encode = |mut timing: Option<&mut wavefront_profile::Profile>,
+                      encoder: &mut wgpu::CommandEncoder,
                       range: std::ops::Range<usize>,
                       repeat: usize|
          -> Result<()> {
@@ -538,11 +613,17 @@ impl Plan {
                     for (i, group) in cmd.groups.iter().enumerate() {
                         pass.set_bind_group(i as u32, group, &[])
                     }
+                    if let Some(p) = timing.as_deref_mut() {
+                        p.start(&mut pass, cmd.program)?;
+                    }
                     if let Some(b) = &cmd.indirect {
                         pass.dispatch_workgroups_indirect(b, 0)
                     } else {
                         let [x, y, z] = cmd.grid.ok_or("Missing dispatch size")?;
                         pass.dispatch_workgroups(x, y, z)
+                    }
+                    if let Some(p) = timing.as_deref() {
+                        p.end(&mut pass);
                     }
                 }
             }
@@ -554,10 +635,16 @@ impl Plan {
                 // Classify and read only the active count before taking slots
                 // from the queue, exactly like Studio's _advanceAdaptiveStage.
                 start = stage.loop_start - 1;
-                encode(&mut encoder, stage.begin..start, 1)?;
+                encode(profile.as_deref_mut(), &mut encoder, stage.begin..start, 1)?;
                 encoder.copy_buffer_to_buffer(&self.queue, 4, &self.stats, 0, 4);
+                if let Some(p) = profile.as_deref() {
+                    p.resolve(&mut encoder);
+                }
                 gpu.queue.submit([encoder.finish()]);
                 map(&gpu.device, &self.stats)?;
+                if let Some(p) = profile.as_deref_mut() {
+                    p.collect(&gpu.device)?;
+                }
                 self.active = word(&self.stats.slice(..).get_mapped_range()?, 0);
                 self.stats.unmap();
                 let slots = self.active.min(stage.capacity).to_le_bytes();
@@ -573,17 +660,38 @@ impl Plan {
                 }
                 encoder = gpu.device.create_command_encoder(&Default::default());
             }
-            encode(&mut encoder, start..stage.loop_start, 1)?;
+            encode(
+                profile.as_deref_mut(),
+                &mut encoder,
+                start..stage.loop_start,
+                1,
+            )?;
             self.started = true;
         }
         if self.active > 0 {
-            encode(&mut encoder, stage.loop_start..stage.tally, STEPS)?;
+            encode(
+                profile.as_deref_mut(),
+                &mut encoder,
+                stage.loop_start..stage.tally,
+                STEPS,
+            )?;
         }
-        encode(&mut encoder, stage.tally..stage.end, 1)?;
+        encode(
+            profile.as_deref_mut(),
+            &mut encoder,
+            stage.tally..stage.end,
+            1,
+        )?;
         encoder.copy_buffer_to_buffer(&self.counters, 0, &self.stats, 0, 24);
 
+        if let Some(p) = profile.as_deref() {
+            p.resolve(&mut encoder);
+        }
         gpu.queue.submit([encoder.finish()]);
         map(&gpu.device, &self.stats)?;
+        if let Some(p) = profile.as_deref_mut() {
+            p.collect(&gpu.device)?;
+        }
         let mut stats = [0; STATS as usize];
         stats.copy_from_slice(&self.stats.slice(..).get_mapped_range()?);
         self.stats.unmap();
@@ -604,11 +712,20 @@ impl Plan {
             self.active = 0;
         }
         stats[28..32].copy_from_slice(&self.active.to_le_bytes());
-        let send = present || count >= target;
+        let compute_ms = started.elapsed().as_secs_f64() * 1e3;
+        // 0 = counts only, 1 = full presentation, >=2 = first sample
+        // eligible for a packed lighting preview. Completion always wins.
+        let compact = request >= 2 && count >= request && count < target;
+        if compact && self.planes.len() != 2 {
+            return Err("Lighting preview requires two planes".into());
+        }
+        let send = request == 1 || compact || count >= target;
         let size = self.planes[0].size();
         let row = size.width * 16;
         let pitch = row.next_multiple_of(256);
-        let bytes = if send {
+        let bytes = if compact {
+            row * size.height
+        } else if send {
             row * size.height * self.planes.len() as u32
         } else {
             0
@@ -617,25 +734,34 @@ impl Plan {
         output.write_all(&stats)?;
         if send {
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
-            for (i, plane) in self.planes.iter().enumerate() {
-                encoder.copy_texture_to_buffer(
-                    plane.as_image_copy(),
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: &self.frame,
-                        layout: wgpu::TexelCopyBufferLayout {
-                            offset: i as u64 * pitch as u64 * size.height as u64,
-                            bytes_per_row: Some(pitch),
-                            rows_per_image: None,
+            if compact {
+                let preview = self
+                    .preview
+                    .get_or_insert_with(|| LightingPreview::new(&gpu.device, &self.planes, bytes));
+                preview.encode(&mut encoder, &self.frame, size);
+            } else {
+                for (i, plane) in self.planes.iter().enumerate() {
+                    encoder.copy_texture_to_buffer(
+                        plane.as_image_copy(),
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: &self.frame,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: i as u64 * pitch as u64 * size.height as u64,
+                                bytes_per_row: Some(pitch),
+                                rows_per_image: None,
+                            },
                         },
-                    },
-                    size,
-                );
+                        size,
+                    );
+                }
             }
             gpu.queue.submit([encoder.finish()]);
             map(&gpu.device, &self.frame)?;
             {
                 let mapped = self.frame.slice(..).get_mapped_range()?;
-                if pitch == row {
+                if compact {
+                    output.write_all(&mapped[..bytes as usize])?;
+                } else if pitch == row {
                     output.write_all(&mapped)?
                 } else {
                     for line in mapped.chunks_exact(pitch as usize) {
@@ -646,6 +772,9 @@ impl Plan {
             self.frame.unmap();
         }
         output.flush()?;
+        if let Some(p) = profile {
+            p.log(serde_json::json!({"size":[size.width,size.height],"compute_ms":compute_ms,"wall_ms":started.elapsed().as_secs_f64()*1e3,"bytes":bytes,"target":target,"min":count,"stage":stage.limit,"active":self.active}))?;
+        }
         Ok(())
     }
 }
@@ -662,6 +791,10 @@ pub fn run(
         & (wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
             | wgpu::Features::FLOAT32_FILTERABLE
             | wgpu::Features::SUBGROUP);
+    let path = std::env::var_os("MODA_WAVEFRONT_PROFILE");
+    if path.is_some() {
+        desc.required_features |= wavefront_profile::FEATURES;
+    }
     desc.required_limits = adapter.limits();
     if rt {
         desc.required_features |= wgpu::Features::EXPERIMENTAL_RAY_QUERY;
@@ -669,6 +802,9 @@ pub fn run(
         desc.experimental_features = unsafe { wgpu::ExperimentalFeatures::enabled() };
     }
     let (device, queue) = pollster::block_on(adapter.request_device(&desc))?;
+    let mut profile = path
+        .map(|path| wavefront_profile::Profile::new(&device, &queue, path))
+        .transpose()?;
     let geometry = rt.then(|| {
         let mut encoder = device.create_command_encoder(&Default::default());
         let mesh = device.create_buffer_init(&BufferInitDescriptor {
@@ -708,13 +844,17 @@ pub fn run(
             let mut data = vec![0; len];
             input.read_exact(&mut data)?;
             let graph = serde_json::from_slice::<Graph>(&data[..json])?;
+            if let Some(p) = &mut profile {
+                p.programs(&graph.programs, &graph.labels);
+            }
             let old = plan.take().map(|p| p.resources).unwrap_or_default();
             plan = Some(Plan::new(&mut gpu, graph, &data[json..], &old)?);
         }
         plan.as_mut().ok_or("Missing WaveFront graph")?.step(
             &gpu,
+            profile.as_mut(),
             word(&header, 2),
-            word(&header, 3) != 0,
+            word(&header, 3),
             &mut output,
         )?;
     }

@@ -12,12 +12,21 @@ through the same Studio local triangle, side, opacity and shadow tests.
 
 The scene handshake supplies world-space triangles with object and triangle
 IDs. Each request has four little-endian u32 fields (payload length, JSON
-length, requested samples, present flag). A new capture supplies the graph
+length, requested samples, presentation request). A new capture supplies the graph
 and packed resources. Subsequent requests have no payload. A reply contains
 the byte length, six Studio counters, stage and active pixel count, then
-optional tightly packed linear RGBA32F color and diffuse planes. The client
-presents and denoises those planes. Do not expose this shader interface to
+optional tightly packed linear color and diffuse planes. A request of 0
+returns counters only, 1 requests RGBA32F and values of 2 or greater request
+an RGBA16F pair once that sample count is reached. Completion always returns
+RGBA32F for final display and denoising. Do not expose this shader interface to
 untrusted origins. The graph depends on the pinned Three binding ABI.
+
+Set `MODA_WAVEFRONT_PROFILE` to a writable JSONL file path before starting
+a worker to time each dispatch on adapters with in-pass timestamp queries.
+Each appended row reports GPU time by program in `kernels_ms` and batch
+wall time, output bytes and progress in `batch`. Identical programs share
+the first label. Timing excludes the browser, graph setup and denoising.
+Leave the variable unset for normal rendering.
 
 The `--candidates` protocol is retained for isolated traversal tests and
 adapter timing. Other capable adapters outside the Windows RTX and Apple M1/M2

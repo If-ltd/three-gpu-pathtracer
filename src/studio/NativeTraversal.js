@@ -107,7 +107,16 @@ async function readTexture( device, texture ) {
 function record( tracer, cache, query ) {
 
 	const backend = tracer.renderer.backend;
-	const resources = [], programs = [], commands = [], stages = [], uploads = [];
+	const resources = [], programs = [], commands = [], stages = [], uploads = [], labels = [];
+	const kernels = [ 'resetSlotsKernel', 'zeroDispatchKernel', 'zeroShadowDispatchKernel', 'populatePixelIndicesKernel',
+		'logicKernel', 'clearMaterialQueueKernel', 'materialQueueKernel', 'materialKernel', 'rayDispatchConverter',
+		'traceRayKernel', 'shadowDispatchConverter', 'traceShadowRayKernel', 'primeSampleCountersKernel',
+		'tallySampleCountsKernel', 'clearAdaptiveQueueKernel', 'adaptiveSamplingKernel' ];
+	// These buffers are initialized and updated on the GPU only. Do not
+	// scan their zero-filled CPU shadows when recording a fresh view.
+	const scratch = new Set( [ tracer.rayDataStorage, tracer.rayQueue, tracer.shadowRayQueue,
+		tracer.rayIntersectionsStorage, tracer.shadowRayIntersectionsStorage, tracer.pixelQueue,
+		tracer.adaptiveRisk, tracer.adaptiveTargets, tracer.materialWorkQueue, tracer.sampleCountersStorage ] );
 	const ids = new Map();
 	const nextCache = new Map();
 	// Record the actual packed uniform locations. The active queue can be
@@ -143,8 +152,7 @@ function record( tracer, cache, query ) {
 			if ( ids.has( a ) ) return ids.get( a );
 			if ( query && b.name === 'StorageBuffer_bvh_nodes' ) return add( { kind: 'mesh' }, a );
 			const bytes = new Uint8Array( a.array.buffer, a.array.byteOffset, a.array.byteLength );
-			const data = new Uint32Array( bytes.buffer, bytes.byteOffset, bytes.length / 4 ).some( x => x !== 0 ) ? bytes : null;
-			return add( { kind: 'storage', size: bytes.length }, a, data );
+			return add( { kind: 'storage', size: bytes.length }, a, scratch.has( a ) ? null : bytes );
 
 		}
 		const t = b.texture;
@@ -174,7 +182,12 @@ function record( tracer, cache, query ) {
 		if ( node === tracer.logicKernel.kernel ) loopStart = commands.length;
 		const code = pipeline.computeProgram.code;
 		let program = programs.indexOf( code );
-		if ( program < 0 ) program = programs.push( code ) - 1;
+		if ( program < 0 ) {
+
+			program = programs.push( code ) - 1;
+			labels.push( kernels.find( name => tracer[ name ]?.kernel === node ) ?? 'compute' );
+
+		}
 		const groups = bindings.map( group => group.bindings.map( bind ) );
 		const dispatch = size ?? node.dispatchSize;
 		const indirect = dispatch.isIndirectStorageBufferAttribute ? ids.get( dispatch ) : null;
@@ -211,7 +224,7 @@ function record( tracer, cache, query ) {
 		backend.compute = compute;
 
 	}
-	const graph = { resources, programs, commands, stages, counters: ids.get( tracer.sampleCountersStorage ),
+	const graph = { resources, programs, labels, commands, stages, counters: ids.get( tracer.sampleCountersStorage ),
 		queue: ids.get( tracer.pixelQueue ), adaptive: tracer.adaptiveSampling, output: ids.get( tracer.outputTarget ),
 		diffuse: tracer.captureDiffuse ? ids.get( tracer.diffuseTarget ) : null };
 	return { graph, uploads, nextCache };
@@ -221,15 +234,13 @@ function record( tracer, cache, query ) {
 async function encode( plan, target, present ) {
 
 	let size = 0;
-	const chunks = [];
+	const chunks = plan ? await Promise.all( plan.uploads.map( ( { data } ) => typeof data === 'function' ? data() : data ) ) : [];
 	if ( plan ) {
 
-		for ( const { descriptor, data } of plan.uploads ) {
+		for ( const [ i, { descriptor } ] of plan.uploads.entries() ) {
 
-			const bytes = typeof data === 'function' ? await data() : data;
 			descriptor.offset = size;
-			size += bytes.length;
-			chunks.push( bytes );
+			size += chunks[ i ].length;
 
 		}
 
@@ -266,11 +277,13 @@ export class NativeTraversal {
 
 	}
 
-	async step( tracer, target, present ) {
+	async step( tracer, target, present, lightingAt ) {
 
 		const generation = tracer._adaptiveGeneration;
 		const plan = this.limit === tracer.maxSamples ? null : record( tracer, this.cache, this.worker.backend === 'ray-query' );
-		const packet = await encode( plan, target, present );
+		// A paused denoiser can consume the already uploaded final planes.
+		if ( ! plan && target > 0 && ( this.counts.convergedMin ?? this.counts.min ) >= target ) return true;
+		const packet = await encode( plan, target, lightingAt ?? present );
 		const frame = await this.worker.render( packet );
 		if ( plan ) this.cache = plan.nextCache;
 		if ( generation !== tracer._adaptiveGeneration ) return false;
@@ -283,6 +296,13 @@ export class NativeTraversal {
 		const { width, height } = tracer.outputTarget;
 		const planes = tracer.captureDiffuse ? [ tracer.outputTarget, tracer.diffuseTarget ] : [ tracer.outputTarget ];
 		const bytes = width * height * 16;
+		if ( lightingAt !== undefined && tracer.captureDiffuse && frame.length === 32 + bytes ) {
+
+			const base = new Uint16Array( frame.buffer, frame.byteOffset + 32, width * height * 4 );
+			const irradiance = new Uint16Array( frame.buffer, base.byteOffset + base.byteLength, base.length );
+			return { base, irradiance };
+
+		}
 		if ( frame.length !== 32 + planes.length * bytes ) throw new Error( 'Invalid WaveFront frame' );
 		for ( const [ i, plane ] of planes.entries() ) {
 
