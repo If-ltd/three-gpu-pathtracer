@@ -1,4 +1,4 @@
-import { ClampToEdgeWrapping, RGBAFormat, FloatType, HalfFloatType, DataUtils, SRGBColorSpace, UnsignedByteType, Vector2, Vector3 } from 'three';
+import { BackSide, ClampToEdgeWrapping, RGBAFormat, FloatType, HalfFloatType, DataUtils, SRGBColorSpace, UnsignedByteType, Vector2, Vector3 } from 'three';
 import { convertToStaticGeometry } from '../../core/utils/convertToStaticGeometry.js';
 
 export const VERTEX_BYTES = 80;
@@ -140,7 +140,7 @@ export function packScene( scene, camera, { width, height, samples = 8, bounces 
 			}
 
 			if ( ! material.visible ) return;
-			if ( object.visibleToShadowRays === false || material.castShadow === false || material.matte ||
+			if ( material.side === BackSide || object.visibleToShadowRays === false || material.castShadow === false || material.matte ||
 				material.iridescence || material.anisotropy || material.dispersion || material.alphaHash || material.flatShading ||
 				! material.isMeshStandardMaterial || material.transparent || material.vertexColors ||
 				material.alphaTest || material.transmission || material.clearcoat || material.sheen ||
