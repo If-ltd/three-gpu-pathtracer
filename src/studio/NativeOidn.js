@@ -89,7 +89,7 @@ function shareScratch( resources, commands, uploads, early, final ) {
 
 }
 
-export async function recordOidn( device, guide, createNetwork, preview ) {
+export async function recordOidn( device, textures, createNetwork, preview ) {
 
 	const resources = [], programs = [], commands = [], uploads = [];
 	const add = ( descriptor, data ) => {
@@ -177,8 +177,20 @@ export async function recordOidn( device, guide, createNetwork, preview ) {
 		createComputePipeline: pipeline,
 		createComputePipelineAsync: async descriptor => pipeline( descriptor ),
 	};
-	const width = guide.width, height = guide.height;
-	const network = await createNetwork( recorder, ( code, blocks, lanes ) => spatial.set( code, { blocks, lanes } ) );
+	// Both preparations have to retire before the owner can release its renderer.
+	const [ inputs, model ] = await Promise.allSettled( [
+		textures, createNetwork( recorder, ( code, blocks, lanes ) => spatial.set( code, { blocks, lanes } ) ),
+	] );
+	if ( model.status === 'rejected' ) throw model.reason;
+	const network = model.value;
+	if ( inputs.status === 'rejected' ) {
+
+		network.dispose();
+		throw inputs.reason;
+
+	}
+	const guide = inputs.value[ 0 ];
+	const { width, height } = guide;
 	async function record( small ) {
 
 		const w = small ? Math.ceil( width / 2 ) : width;

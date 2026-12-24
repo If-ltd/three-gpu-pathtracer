@@ -1015,7 +1015,7 @@ export class WebGPUPathTracer {
 	async prepareNativeOidn( guides, createNetwork, preview, samples ) {
 
 		const backend = this._renderer.backend;
-		const textures = guides.map( t => backend.get( t ).texture );
+		const textures = Promise.resolve( guides ).then( list => list.map( t => backend.get( t ).texture ) );
 		await this._pathTracer.nativeTraversal.prepareOidn( backend.device, textures, createNetwork, preview, samples );
 
 	}

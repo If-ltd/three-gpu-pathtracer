@@ -326,14 +326,19 @@ export class NativeTraversal {
 
 	async prepareOidn( device, textures, createNetwork, preview, samples ) {
 
-		const { width, height } = textures[ 0 ];
-		const key = [ width, height, preview ].join( '/' );
-		if ( this.filterKey !== key ) {
+		// The first network can prepare its weights during MRT compilation.
+		// A resident network only needs new guides unless the image layout changed.
+		if ( this.network ) textures = await textures;
+		if ( ! this.network || textures[ 0 ].width !== this.filterWidth ||
+			textures[ 0 ].height !== this.filterHeight || this.network.graph.packed !== preview ) {
 
-			this.network = await recordOidn( device, textures[ 0 ], createNetwork, preview );
-			this.filterKey = key;
+			this.network = await recordOidn( device, textures, createNetwork, preview );
+			textures = await textures;
 
 		}
+		const { width, height } = textures[ 0 ];
+		this.filterWidth = width;
+		this.filterHeight = height;
 		const guides = textures.map( t => ( { kind: 'texture', format: t.format, width, height, layers: 1,
 			levels: 1, dimension: '2d', array: false, storage: false } ) );
 		this.filter = {

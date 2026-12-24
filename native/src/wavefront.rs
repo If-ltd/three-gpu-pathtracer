@@ -12,6 +12,9 @@ mod oidn;
 const MAX_BYTES: usize = 512 << 20;
 const STATS: u64 = 32;
 const STEPS: usize = 32;
+// Keep the first preview and profiling boundaries intact. Once lighting is
+// visible, amortize the Metal counter read across two dispatch sequences.
+const METAL_LIGHTING_STEPS: usize = 2 * STEPS;
 
 #[derive(Deserialize)]
 struct Graph {
@@ -638,7 +641,7 @@ struct Plan {
     queue: wgpu::Buffer,
     stats: wgpu::Buffer,
     planes: Vec<wgpu::Texture>,
-    frame: wgpu::Buffer,
+    frame: Option<wgpu::Buffer>,
     adaptive: bool,
 }
 fn staging(device: &Device, size: u64) -> wgpu::Buffer {
@@ -747,6 +750,7 @@ impl Plan {
             .collect::<Result<Vec<_>>>()?;
         let get = |i: usize| resources.get(i).ok_or("Invalid resource index");
         let previous_filter = previous.as_mut().and_then(|plan| plan.filter.take());
+        let frame = previous.as_mut().and_then(|plan| plan.frame.take());
         let programs = match graph.programs {
             Some(sources) => gpu.programs(sources)?,
             None => previous.ok_or("Missing cached programs")?.programs,
@@ -811,7 +815,7 @@ impl Plan {
             queue,
             stats: staging(&gpu.device, STATS),
             planes,
-            frame: staging(&gpu.device, bytes),
+            frame,
             adaptive: graph.adaptive,
             timing: graph.timing,
         })
@@ -826,6 +830,14 @@ impl Plan {
         output: &mut impl Write,
     ) -> Result<()> {
         let group_start = Instant::now();
+        let long_batch = request == 0
+            && profile.is_none()
+            && self
+                .filter
+                .as_ref()
+                .is_some_and(|f| f.packed && f.samples == target)
+            && !gpu.query
+            && gpu.device.adapter_info().backend == wgpu::Backend::Metal;
         let mut batches = 0;
         loop {
             batches += 1;
@@ -904,7 +916,11 @@ impl Plan {
                     profile.as_deref_mut(),
                     &mut encoder,
                     stage.loop_start..stage.tally,
-                    STEPS,
+                    if long_batch && batches == 1 {
+                        METAL_LIGHTING_STEPS
+                    } else {
+                        STEPS
+                    },
                 )?;
             }
             encode(
@@ -972,7 +988,7 @@ impl Plan {
             if self.filter.is_some()
                 && !send
                 && profile.is_none()
-                && batches < 4
+                && batches < if long_batch { 3 } else { 4 }
                 && group_start.elapsed().as_millis() < 80
             {
                 continue;
@@ -985,11 +1001,22 @@ impl Plan {
             output.write_all(&stats)?;
             let filter_start = Instant::now();
             if send {
+                // Packed lighting has no row padding and uses half the space of
+                // two RGBA32F planes. Reuse the mapping across camera updates.
+                let read_bytes = if compact || filtered {
+                    u64::from(bytes)
+                } else {
+                    u64::from(pitch) * u64::from(size.height) * self.planes.len() as u64
+                };
+                let frame = match &self.frame {
+                    Some(buffer) if buffer.size() == read_bytes => buffer,
+                    _ => self.frame.insert(staging(&gpu.device, read_bytes)),
+                };
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());
                 if filtered {
                     self.filter.as_ref().unwrap().encode(
                         &mut encoder,
-                        &self.frame,
+                        frame,
                         compact,
                         bytes,
                         profile.as_deref_mut(),
@@ -1001,13 +1028,13 @@ impl Plan {
                     let preview = self.preview.get_or_insert_with(|| {
                         LightingPreview::new(&gpu.device, &self.planes, bytes)
                     });
-                    preview.encode(&mut encoder, &self.frame, size);
+                    preview.encode(&mut encoder, frame, size);
                 } else {
                     for (i, plane) in self.planes.iter().enumerate() {
                         encoder.copy_texture_to_buffer(
                             plane.as_image_copy(),
                             wgpu::TexelCopyBufferInfo {
-                                buffer: &self.frame,
+                                buffer: frame,
                                 layout: wgpu::TexelCopyBufferLayout {
                                     offset: i as u64 * pitch as u64 * size.height as u64,
                                     bytes_per_row: Some(pitch),
@@ -1019,14 +1046,14 @@ impl Plan {
                     }
                 }
                 gpu.queue.submit([encoder.finish()]);
-                map(&gpu.device, &self.frame)?;
+                map(&gpu.device, frame)?;
                 if filtered {
                     if let Some(p) = profile.as_deref_mut() {
                         p.collect(&gpu.device)?;
                     }
                 }
                 {
-                    let mapped = self.frame.slice(..).get_mapped_range()?;
+                    let mapped = frame.slice(..).get_mapped_range()?;
                     if filtered {
                         output.write_all(if half { b"OIDH" } else { b"OIDN" })?;
                         output.write_all(
@@ -1045,7 +1072,7 @@ impl Plan {
                         }
                     }
                 }
-                self.frame.unmap();
+                frame.unmap();
             }
             // Keep counts and frame payloads aligned. Step time includes writes
             // to the pipe, but excludes graph creation and the final flush.
