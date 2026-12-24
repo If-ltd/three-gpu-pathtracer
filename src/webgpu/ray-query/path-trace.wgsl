@@ -1,0 +1,193 @@
+// Both hosts prepend their own ray query enable directive.
+struct Params {
+	size: vec2u,
+	samples: u32,
+	bounces: u32,
+	camera: mat4x4f,
+	inverseProjection: mat4x4f,
+	background: vec4f,
+	lightCenter: vec4f,
+	lightU: vec4f,
+	lightV: vec4f,
+	radiance: vec4f,
+}
+
+struct Vertex {
+	position: vec3f,
+	roughness: f32,
+	normal: vec3f,
+	metalness: f32,
+	color: vec4f,
+	emission: vec4f,
+}
+
+@group(0) @binding(0) var tlas: acceleration_structure;
+@group(0) @binding(1) var<uniform> params: Params;
+@group(0) @binding(2) var<storage, read> vertices: array<Vertex>;
+@group(0) @binding(3) var<storage, read_write> frame: array<vec4f>;
+
+const PI = 3.14159265359;
+const EPSILON = 0.0001;
+const FAR = 1e30;
+var<private> seed: u32;
+
+fn random() -> f32 {
+	seed = seed * 747796405u + 2891336453u;
+	let word = ((seed >> ((seed >> 28u) + 4u)) ^ seed) * 277803737u;
+	return f32(((word >> 22u) ^ word) >> 8u) / 16777216.0;
+}
+
+fn trace(origin: vec3f, direction: vec3f, distance: f32) -> RayIntersection {
+	var query: ray_query;
+	rayQueryInitialize(&query, tlas, RayDesc(0u, 255u, 0.0, distance, origin, direction));
+	// All triangles are opaque. Traversal commits the closest hit without candidates.
+	_ = rayQueryProceed(&query);
+	return rayQueryGetCommittedIntersection(&query);
+}
+
+struct Surface {
+	n: vec3f,
+	v: vec3f,
+	diffuse: vec3f,
+	f0: vec3f,
+	alpha2: f32,
+	pSpecular: f32,
+}
+
+fn smithG1(cosine: f32, alpha2: f32) -> f32 {
+	return 2.0 * cosine / (cosine + sqrt(alpha2 + (1.0 - alpha2) * cosine * cosine));
+}
+
+// RGB = BRDF times incident cosine, A = mixture density in solid angle.
+fn evaluate(s: Surface, l: vec3f) -> vec4f {
+	let nl = dot(s.n, l);
+	if (nl <= 0.0) { return vec4f(0); }
+	let nv = dot(s.n, s.v);
+	let h = normalize(l + s.v);
+	let nh = saturate(dot(s.n, h));
+	let vh = saturate(dot(s.v, h));
+	let denom = (1.0 - nh * nh) + nh * nh * s.alpha2;
+	let d = s.alpha2 / (PI * denom * denom);
+	let g = smithG1(nv, s.alpha2) * smithG1(nl, s.alpha2);
+	let f = s.f0 + (1.0 - s.f0) * pow(1.0 - vh, 5.0);
+	let brdfCos = (1.0 - f) * s.diffuse * nl / PI + f * d * g / (4.0 * nv);
+	return vec4f(brdfCos, mix(nl / PI, d * nh / (4.0 * vh), s.pSpecular));
+}
+
+fn sampleDirection(s: Surface) -> vec3f {
+	let axis = select(vec3f(0, 0, 1), vec3f(1, 0, 0), abs(s.n.z) > 0.99);
+	let tangent = normalize(cross(axis, s.n));
+	let bitangent = cross(s.n, tangent);
+	let specular = random() < s.pSpecular;
+	let phi = 2.0 * PI * random();
+	let u = random();
+	// Stretch a cosine-weighted direction to sample the GGX half vector.
+	// Computing sin(theta) from 1 - cos²(theta) loses precision near the mirror limit.
+	let radius = sqrt(u * select(1.0, s.alpha2, specular));
+	let dir = normalize(sqrt(1.0 - u) * s.n + radius * (cos(phi) * tangent + sin(phi) * bitangent));
+	return select(dir, reflect(-s.v, dir), specular);
+}
+
+// Combine uniform sampling of the rectangle with BSDF sampling in solid angle.
+fn powerWeight(pdf: f32, other: f32) -> f32 {
+	let ratio = other / pdf;
+	return 1.0 / (1.0 + ratio * ratio);
+}
+
+fn lightDistance(origin: vec3f, direction: vec3f) -> f32 {
+	let u = params.lightU.xyz;
+	let v = params.lightV.xyz;
+	let areaNormal = cross(u, v);
+	let projectedArea = dot(areaNormal, direction);
+	if (projectedArea <= 0.0 || all(params.radiance.rgb == vec3f(0))) { return FAR; }
+	let offset = origin - params.lightCenter.xyz;
+	let dist = -dot(areaNormal, offset) / projectedArea;
+	let point = offset + dist * direction;
+	if (dist <= EPSILON || abs(dot(point, u)) > 0.5 * dot(u, u) || abs(dot(point, v)) > 0.5 * dot(v, v)) {
+		return FAR;
+	}
+	return dist;
+}
+
+fn directLight(s: Surface, origin: vec3f, face: vec3f) -> vec3f {
+	if (all(params.radiance.rgb == vec3f(0))) { return vec3f(0); }
+	let u = params.lightU.xyz;
+	let v = params.lightV.xyz;
+	let delta = params.lightCenter.xyz + (random() - 0.5) * u + (random() - 0.5) * v - origin;
+	let dist = length(delta);
+	if (dist <= EPSILON) { return vec3f(0); }
+	let l = delta / dist;
+	// RectAreaLight emits along local -Z. The cross product includes its area.
+	let projectedArea = dot(cross(u, v), l);
+	if (projectedArea <= 0.0 || dot(face, l) <= 0.0 || dot(s.n, l) <= 0.0) { return vec3f(0); }
+	if (trace(origin, l, dist - EPSILON).kind != 0u) { return vec3f(0); }
+	let lightPdf = dist * dist / projectedArea;
+	let bsdf = evaluate(s, l);
+	return params.radiance.rgb * bsdf.rgb * (powerWeight(lightPdf, bsdf.a) / lightPdf);
+}
+
+fn path(pixel: vec2u) -> vec3f {
+	let uv = (vec2f(pixel) + vec2f(random(), random())) / vec2f(params.size);
+	let ndc = uv * vec2f(2, -2) + vec2f(-1, 1);
+	let view = params.inverseProjection * vec4f(ndc, 1, 1);
+	var origin = params.camera[3].xyz;
+	var direction = normalize((params.camera * vec4f(view.xyz, 0)).xyz);
+	var throughput = vec3f(1);
+	var result = vec3f(0);
+	var previousPdf = 0.0;
+	for (var depth = 0u; ; depth++) {
+		let dist = lightDistance(origin, direction);
+		let hit = trace(origin, direction, dist);
+		if (hit.kind == 0u) {
+			if (dist == FAR) {
+				result += throughput * params.background.rgb;
+			} else {
+				var weight = 1.0;
+				if (depth > 0u) {
+					let projectedArea = dot(cross(params.lightU.xyz, params.lightV.xyz), direction);
+					weight = powerWeight(previousPdf, dist * dist / projectedArea);
+				}
+				result += throughput * params.radiance.rgb * weight;
+			}
+			break;
+		}
+		if (depth == params.bounces) { break; }
+
+		let i = 3u * hit.primitive_index;
+		let a = vertices[i];
+		let b = vertices[i + 1u];
+		let c = vertices[i + 2u];
+		let bc = hit.barycentrics;
+		let outward = normalize(cross(b.position - a.position, c.position - a.position));
+		let face = faceForward(outward, direction, outward);
+		let shadingNormal = normalize((1.0 - bc.x - bc.y) * a.normal + bc.x * b.normal + bc.y * c.normal);
+		let n = faceForward(shadingNormal, direction, outward);
+		let alpha = max(0.0025, a.roughness * a.roughness);
+		let surface = Surface(select(face, n, dot(n, direction) < 0.0), -direction,
+			a.color.rgb * (1.0 - a.metalness), mix(vec3f(0.04), a.color.rgb, a.metalness),
+			alpha * alpha, mix(0.25, 1.0, a.metalness));
+
+		origin += direction * hit.t + face * EPSILON;
+		result += throughput * (a.emission.rgb + directLight(surface, origin, face));
+
+		direction = sampleDirection(surface);
+		if (dot(face, direction) <= 0.0) { break; }
+		let weight = evaluate(surface, direction);
+		if (weight.a <= 0.0) { break; }
+		previousPdf = weight.a;
+		throughput *= weight.rgb / weight.a;
+	}
+	return result;
+}
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+	if (any(id.xy >= params.size)) { return; }
+	let index = id.y * params.size.x + id.x;
+	seed = index;
+	var sum = vec3f(0);
+	for (var i = 0u; i < params.samples; i++) {
+		sum += path(id.xy);
+	}
+	frame[index] = vec4f(sum / f32(params.samples), 1.0);
+}
