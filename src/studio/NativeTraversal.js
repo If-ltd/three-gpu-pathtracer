@@ -373,7 +373,12 @@ export class NativeTraversal {
 			const header = new DataView( frame.buffer, frame.byteOffset, frame.length );
 			if ( header.getUint32( offset ) !== 0x4f49444e ) throw new Error( 'Missing native OIDN output' );
 			this.filterMs += header.getFloat32( offset + 4, true );
-			offset += 8;
+			if ( header.getUint32( offset + 8, true ) !== width || header.getUint32( offset + 12, true ) !== height ) {
+
+				throw new Error( 'Invalid native OIDN dimensions' );
+
+			}
+			offset += 16;
 
 		}
 		if ( lightingAt !== undefined && tracer.captureDiffuse && frame.length === offset + bytes ) {

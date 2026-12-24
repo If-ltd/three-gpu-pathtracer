@@ -739,7 +739,7 @@ impl Plan {
         let bytes = (size.width * 16).next_multiple_of(256) as u64
             * size.height as u64
             * planes.len() as u64;
-        if bytes + STATS > MAX_BYTES as u64 {
+        if bytes + STATS + 16 > MAX_BYTES as u64 {
             return Err("Output too large".into());
         }
         for (i, stage) in graph.stages.iter().enumerate() {
@@ -931,7 +931,7 @@ impl Plan {
                 .filter
                 .as_ref()
                 .is_some_and(|f| compact || (count >= target && target == f.samples));
-            let extra = if filtered { 8 } else { 0 };
+            let extra = if filtered { 16 } else { 0 };
             output.write_all(&(STATS as u32 + bytes + extra).to_le_bytes())?;
             output.write_all(&stats)?;
             let filter_start = Instant::now();
@@ -983,6 +983,8 @@ impl Plan {
                         output.write_all(
                             &(filter_start.elapsed().as_secs_f32() * 1000.0).to_le_bytes(),
                         )?;
+                        output.write_all(&size.width.to_le_bytes())?;
+                        output.write_all(&size.height.to_le_bytes())?;
                     }
                     if compact || filtered {
                         output.write_all(&mapped[..bytes as usize])?;
