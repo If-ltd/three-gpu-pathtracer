@@ -116,7 +116,7 @@ export function refitWideNodes( data ) {
 export function wideRaycast( buffers, scalar, opacity, options ) {
 
 	const { name, shapeStruct, resultStruct, prefixFn, intersectRangeFn, transformShapeFn, transformResultFn, resetShapeFn, terminateOnHit } = options;
-	return pipelineWgslTagFn(242)`
+	const cast = pipelineWgslTagFn(242)`
 		fn ${ name }( shape: ${ shapeStruct }, result: ptr<function, ${ resultStruct }> ) -> bool {
 			${ prefixFn }();
 			var stack: array<u32, ${ STACK_DEPTH }>;
@@ -190,5 +190,8 @@ export function wideRaycast( buffers, scalar, opacity, options ) {
 			return hit;
 		}
 	`;
+	cast.outputType = resultStruct;
+	cast.functionName = name;
+	return cast;
 
 }
