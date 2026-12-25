@@ -1026,7 +1026,8 @@ export class WebGPUPathTracer {
 		if ( this.pause || ! tracer.nativeTraversal ) return this.renderSample( { present } );
 		const updated = await tracer.nativeTraversal.step( tracer, target, present, lightingAt );
 		if ( typeof updated === 'object' ) return updated;
-		if ( ! updated ) return;
+		// Counts-only replies have not submitted anything to the local WebGPU queue.
+		if ( ! updated ) return false;
 		this.pause = true;
 		try {
 

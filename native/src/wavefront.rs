@@ -18,6 +18,8 @@ const METAL_LIGHTING_STEPS: usize = 2 * STEPS;
 
 #[derive(Deserialize)]
 struct Graph {
+    #[serde(rename = "uploadBytes")]
+    upload_bytes: Option<usize>,
     #[serde(default)]
     timing: bool,
     oidn: Option<oidn::FilterGraph>,
@@ -1097,6 +1099,35 @@ impl Plan {
     }
 }
 
+// Offsets in the graph always refer to the original byte stream. A record
+// contains two word counts, a repeated four-byte value and its literal prefix.
+// Once both tails have equal length the remaining bytes are all literals.
+fn unpack_uploads(mut src: &[u8], size: usize) -> Result<Vec<u8>> {
+    let mut bytes = vec![0; size];
+    let mut dst = &mut bytes[..];
+    while src.len() < dst.len() {
+        let header = src.get(..12).ok_or("Truncated upload record")?;
+        let literals = word(header, 0) as usize * 4;
+        let count = word(header, 1) as usize * 4;
+        src = &src[12..];
+        if count < 256 || literals > src.len() || literals + count > dst.len() {
+            return Err("Invalid upload record".into());
+        }
+        dst[..literals].copy_from_slice(&src[..literals]);
+        dst[literals..literals + count]
+            .as_chunks_mut::<4>()
+            .0
+            .fill(header[8..12].try_into()?);
+        src = &src[literals..];
+        dst = &mut dst[literals + count..];
+    }
+    if src.len() != dst.len() {
+        return Err("Invalid upload tail".into());
+    }
+    dst.copy_from_slice(src);
+    Ok(bytes)
+}
+
 const OPEN: u32 = 1;
 const STEP: u32 = 2;
 const CLOSE: u32 = 3;
@@ -1248,13 +1279,24 @@ pub fn run(
                             .iter()
                             .all(|p| p.pipeline.get_subgroup_size() == Some(32)),
                 );
+                reply[1] = 1; // Solid upload blocks, independent of the denoiser.
                 output.write_all(&reply)?;
                 output.flush()?;
                 continue;
             }
             let plan_start = Instant::now();
             let graph = serde_json::from_slice::<Graph>(&data[..json])?;
-            let data = &data[json..];
+            let mut data = &data[json..];
+            let expanded;
+            if let Some(size) = graph.upload_bytes {
+                if size > MAX_BYTES - json || size < data.len() || size % 4 != 0 {
+                    return Err("Invalid WaveFront upload size".into());
+                }
+                if size > data.len() {
+                    expanded = unpack_uploads(data, size)?;
+                    data = &expanded;
+                }
+            }
             if let Some(offset) = graph.geometry {
                 let mut src = data.get(offset..).ok_or("Invalid geometry offset")?;
                 let updated = gpu.geometry(candidates::read_geometry(&mut src)?, &sessions);
@@ -1294,4 +1336,28 @@ pub fn run(
             )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::unpack_uploads;
+
+    #[test]
+    fn restores_literal_prefix_solid_block_and_literal_tail() {
+        let mut encoded = vec![1, 0, 0, 0, 64, 0, 0, 0, 10, 20, 30, 40];
+        encoded.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let mut expected = vec![1, 2, 3, 4];
+        expected.extend([10, 20, 30, 40].repeat(64));
+        expected.extend([5, 6, 7, 8]);
+        assert_eq!(unpack_uploads(&encoded, 264).unwrap(), expected);
+    }
+
+    #[test]
+    fn rejects_incomplete_or_oversized_upload_records() {
+        assert!(unpack_uploads(&[0; 8], 256).is_err());
+        assert!(unpack_uploads(&[0; 12], 256).is_err());
+        assert!(unpack_uploads(&[1, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0], 260).is_err());
+        assert!(unpack_uploads(&[0, 0, 0, 0, 65, 0, 0, 0, 0, 0, 0, 0], 256).is_err());
+        assert!(unpack_uploads(&[0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4], 256).is_err());
+    }
 }

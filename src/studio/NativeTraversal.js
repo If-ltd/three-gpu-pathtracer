@@ -292,7 +292,39 @@ function record( tracer, cache, query, scene ) {
 
 }
 
-async function encode( plan, target, present, geometry ) {
+// Each record replaces at least one solid 256-byte block with three words
+// and the literal prefix. Use the mapped texture row alignment as the stride.
+function packUploads( packet, start ) {
+
+	const words = new Uint32Array( packet.buffer, start );
+	const block = 64;
+	let write = 0, read = 0;
+	for ( let i = 0; i + block <= words.length; i += block ) {
+
+		const value = words[ i ];
+		if ( words[ i + block - 1 ] !== value ) continue;
+		let end = i + 1;
+		while ( end < words.length && words[ end ] === value ) end ++;
+		if ( end - i < block ) continue;
+
+		words.copyWithin( write + 3, read, i );
+		words[ write ++ ] = i - read;
+		words[ write ++ ] = end - i;
+		words[ write ++ ] = value;
+		write += i - read;
+		read = end;
+		i = Math.ceil( end / block ) * block - block;
+
+	}
+	if ( ! write ) return packet;
+	words.copyWithin( write, read );
+	const length = start + ( write + words.length - read ) * 4;
+	new Uint32Array( packet.buffer, 0, 1 )[ 0 ] = length - 16;
+	return new Uint8Array( packet.buffer.transferToFixedLength( length ) );
+
+}
+
+async function encode( plan, target, present, geometry, compact ) {
 
 	let size = 0;
 	const uploads = plan?.uploads ?? [];
@@ -308,11 +340,17 @@ async function encode( plan, target, present, geometry ) {
 		size += geometry.length;
 
 	}
+	// The worker must opt in before any resource offsets can reference
+	// unpacked bytes. Keep small updates and shader warm-up packets unchanged.
+	const pack = compact && size >= 1024 * 1024 && size % 4 === 0;
+	if ( pack ) plan.graph.uploadBytes = size;
 	const json = plan ? new TextEncoder().encode( JSON.stringify( plan.graph ) ) : new Uint8Array();
-	const packet = new Uint8Array( 16 + json.length + size );
-	new Uint32Array( packet.buffer, 0, 4 ).set( [ packet.length - 16, json.length, target, Number( present ) ] );
+	const jsonSize = pack ? Math.ceil( json.length / 4 ) * 4 : json.length;
+	const packet = new Uint8Array( 16 + jsonSize + size );
+	new Uint32Array( packet.buffer, 0, 4 ).set( [ packet.length - 16, jsonSize, target, Number( present ) ] );
 	packet.set( json, 16 );
-	const start = 16 + json.length;
+	const start = 16 + jsonSize;
+	packet.fill( 32, 16 + json.length, start ); // JSON whitespace aligns the binary payload.
 	const reads = copyTextures( uploads, packet, start );
 	for ( const { descriptor, data } of uploads ) {
 
@@ -321,7 +359,7 @@ async function encode( plan, target, present, geometry ) {
 	}
 	if ( geometry ) packet.set( geometry, start + plan.graph.geometry );
 	await reads;
-	return packet;
+	return pack ? packUploads( packet, start ) : packet;
 
 }
 
@@ -333,6 +371,7 @@ export class NativeTraversal {
 		this.scene = scene;
 		this.programs = [];
 		this.metalMatrix = false;
+		this.compactUploads = false;
 		this.geometryDirty = false;
 		this.cache = new Map();
 		this.reset();
@@ -368,6 +407,7 @@ export class NativeTraversal {
 		if ( result.status === 'rejected' ) throw result.reason;
 		if ( result.value.length !== 32 ) throw new Error( 'Invalid Metal warm-up response' );
 		this.metalMatrix = result.value[ 0 ] === 1;
+		this.compactUploads = result.value[ 1 ] === 1;
 
 	}
 
@@ -447,7 +487,7 @@ export class NativeTraversal {
 		if ( plan ) plan.graph.timing = true;
 		// Continuations have no uploads. Submit them before returning control to
 		// the renderer so it can composite an independent preview concurrently.
-		const packet = plan ? await encode( plan, target, request, geometry ) :
+		const packet = plan ? await encode( plan, target, request, geometry, this.compactUploads ) :
 			new Uint8Array( new Uint32Array( [ 0, 0, target, Number( request ) ] ).buffer );
 		const encoded = performance.now();
 		timing.packetMs += encoded - started;

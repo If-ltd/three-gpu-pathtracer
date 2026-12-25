@@ -30,6 +30,13 @@ an RGBA16F pair once that sample count is reached. Completion always returns
 RGBA32F for final display and denoising. Do not expose this shader interface to
 untrusted origins. The graph depends on the pinned Three binding ABI.
 
+Byte one of the precompile reply advertises compact uploads. When the graph
+includes `uploadBytes`, offsets are relative to the expanded payload. While
+the remaining payload is shorter than the remaining output, read three u32s
+(literal word count, repeated word count, fill value), copy the literal words
+that follow, then emit the repeated value. Copy the equal-length tail directly.
+Older workers receive uncompressed packets.
+
 For an A/B test, start the worker with `MODA_METAL_OIDN_MATRIX=1`.
 A compatible Apple Metal device advertises FP32 8×8 cooperative matrices
 in byte zero of the 32-byte precompile reply after confirming 32-lane

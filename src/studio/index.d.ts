@@ -232,7 +232,7 @@ export class WebGPUPathTracer {
 	prepareNativeOidn( guides: readonly [ Texture, Texture ] | Promise<readonly [ Texture, Texture ]>,
 		createNetwork: ( device: GPUDevice, registerSpatial: ( code: string, blocks: number, lanes: number, matrixGroups?: number ) => void, metalMatrix: boolean ) => Promise<{ dispose(): void }>,
 		preview: boolean, samples: number ): Promise<void>;
-	renderSampleAsync( options?: { present?: boolean; target?: number; lightingAt?: number } ): Promise<void | { base: Uint16Array; irradiance: Uint16Array }>;
+	renderSampleAsync( options?: { present?: boolean; target?: number; lightingAt?: number } ): Promise<void | false | { base: Uint16Array; irradiance: Uint16Array }>;
 	renderSample( options?: { present?: boolean } ): void;
 	renderDebugBounds( options?: DebugBoundsOptions ): void;
 	renderTextureAtlas( layer?: number ): void;
