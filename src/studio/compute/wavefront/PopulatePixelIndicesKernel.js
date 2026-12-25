@@ -17,6 +17,7 @@ export class PopulatePixelIndicesKernel extends ComputeKernel {
 	constructor(adaptiveSampling = false, soa = false, shaderList) {
 
 		const params = {
+			selection: storage( new StorageBufferAttribute( new Uint32Array( 1 ), 1 ), 'uint' ).toReadOnly(),
 			rayDataStorage: storage( new StorageBufferAttribute( 1, 1 ), soa ? 'uint' : rayDataStruct ),
 			pixelQueue: storage( new StorageBufferAttribute( 1, 1 ), 'uint' ),
 			targetDimensions: uniform( new Vector2() ),
@@ -74,7 +75,7 @@ export class PopulatePixelIndicesKernel extends ComputeKernel {
 				}
 
 			}
-		` : bindPipelineShader(shaderList.populatePixels, { pixelQueue: params.pixelQueue, capacity: path.capacity, initializeAdaptive: initializeAdaptive, writePixelIndex: path.write.pixelIndex, writeResultColor: path.write.resultColor, writeThroughputColor: path.write.throughputColor, writeObjectIndex: path.write.objectIndex, writeAlphaDepth: path.write.alphaDepth, writeRayIntersectionIndex: path.write.rayIntersectionIndex, writeShadowRayIntersectionIndex: path.write.shadowRayIntersectionIndex }));
+		` : bindPipelineShader(shaderList.populatePixels, { selection: params.selection, pixelQueue: params.pixelQueue, capacity: path.capacity, initializeAdaptive: initializeAdaptive, writePixelIndex: path.write.pixelIndex, writeResultColor: path.write.resultColor, writeThroughputColor: path.write.throughputColor, writeObjectIndex: path.write.objectIndex, writeAlphaDepth: path.write.alphaDepth, writeRayIntersectionIndex: path.write.rayIntersectionIndex, writeShadowRayIntersectionIndex: path.write.shadowRayIntersectionIndex }));
 
 		super( fn( params ) );
 

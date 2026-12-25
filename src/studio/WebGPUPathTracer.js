@@ -381,6 +381,12 @@ export class WebGPUPathTracer {
 	 * @type {Texture|null}
 	 * @readonly
 	 */
+	set motionPixels( pixels ) {
+
+		this._pathTracer.motionPixels = pixels;
+
+	}
+
 	get diffuseTarget() { return this._pathTracer.diffuseTarget ?? null; }
 
 	get target() {
