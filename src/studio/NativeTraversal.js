@@ -217,7 +217,8 @@ function record( tracer, cache, query, scene, lightingAt, growAfterPreview ) {
 			const bytes = new Uint8Array( a.array.buffer, a.array.byteOffset, a.array.byteLength );
 			const previous = cache.get( a );
 			const reuse = previous?.version === a.version && previous?.array === a.array ? previous.id : null;
-			const id = add( { kind: 'storage', size: bytes.length, reuse }, a, scratch.has( a ) || reuse !== null ? null : bytes );
+			const immutable = attributes.has( a ) && b.access === 'readOnly';
+			const id = add( { kind: 'storage', size: bytes.length, reuse, immutable }, a, scratch.has( a ) || reuse !== null ? null : bytes );
 			if ( attributes.has( a ) ) nextCache.set( a, { id, version: a.version, array: a.array } );
 			return id;
 

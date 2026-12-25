@@ -206,7 +206,8 @@ export async function recordOidn( device, textures, createNetwork, preview, prec
 				// Each dispatch must see its own immutable tile parameters.
 				write( bytes ) { data = bytes; id = undefined; },
 				dimensions() { return new Uint32Array( data.buffer, data.byteOffset, data.byteLength / 4 ); },
-				id() { return id ??= add( { kind, size }, data ); },
+				// Only mapped model weights and biases survive a filter session.
+				id() { return id ??= add( { kind, size, immutable: kind === 'storage' && mapped !== null }, data ); },
 				destroy() {},
 			};
 

@@ -64,12 +64,13 @@ export class MaterialKernel extends ComputeKernel {
             fn materialWorkIndex(workIndex: u32) -> u32 {
                 let queue = &${params.workQueue};
                 let capacity = (arrayLength(queue) - 4u) / 4u;
-                var offset = workIndex;
-                for (var group = 0u; group < 4u; group++) {
-                    if (offset < queue[group]) { return queue[4u + group * capacity + offset]; }
-                    offset -= queue[group];
-                }
-                return workIndex;
+                // Every active slot belongs to one queue, including terminated paths.
+                let transmissionStart = queue[0];
+                let metalStart = transmissionStart + queue[1];
+                let otherStart = metalStart + queue[2];
+                let base = select(select(0u, capacity - transmissionStart, workIndex >= transmissionStart),
+                    select(2u * capacity - metalStart, 3u * capacity - otherStart, workIndex >= otherStart), workIndex >= metalStart);
+                return queue[4u + base + workIndex];
             }
         ` : bindPipelineShader(shaderList.materialWorkIndex, { workQueue: params.workQueue })) : (shaderList === undefined ? pipelineWgslTagFn(77)`fn materialWorkIndex(workIndex: u32) -> u32 { return workIndex; }` : bindPipelineShader(shaderList.directMaterialWorkIndex, {  }));
         const hasContribution = createHasContributionFn(pruneZeroContribution);

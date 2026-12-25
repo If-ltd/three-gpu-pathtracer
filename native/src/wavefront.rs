@@ -50,6 +50,8 @@ enum Resource {
     Storage {
         size: usize,
         reuse: Option<usize>,
+        #[serde(default)]
+        immutable: bool,
         offset: Option<usize>,
     },
     Mesh,
@@ -134,20 +136,20 @@ struct Geometry {
     tlas: wgpu::Tlas,
 }
 
-// Only immutable sampled textures are shared across sessions. Compare exact
-// padded mip bytes and layout, never renderer-owned IDs or approximate keys.
-struct CachedTexture {
+// Only immutable scene inputs and filter weights are shared across sessions. Compare exact
+// bytes and layout, never renderer-owned IDs or approximate keys.
+struct CachedResource {
     bytes: Vec<u8>,
     array: bool,
     binding: Binding,
 }
-const TEXTURE_BUDGET: usize = 96 << 20;
+const CACHE_BUDGET: usize = 96 << 20;
 const PIPELINE_LIMIT: usize = 128;
 struct Gpu {
     device: Device,
     queue: Queue,
     query: bool,
-    textures: VecDeque<CachedTexture>,
+    cache: VecDeque<CachedResource>,
     cache_bytes: usize,
     last_geometry: Option<Arc<Geometry>>,
     pipelines: HashMap<String, Program>,
@@ -195,6 +197,25 @@ impl Gpu {
             self.last_geometry = Some(result.clone());
         }
         Some(result)
+    }
+
+    fn reuse(&mut self, i: usize) -> Binding {
+        let entry = self.cache.remove(i).unwrap();
+        let binding = entry.binding.clone();
+        self.cache.push_back(entry);
+        binding
+    }
+
+    fn remember(&mut self, bytes: &[u8], array: bool, binding: &Binding) {
+        while self.cache_bytes + bytes.len() > CACHE_BUDGET {
+            self.cache_bytes -= self.cache.pop_front().unwrap().bytes.len();
+        }
+        self.cache_bytes += bytes.len();
+        self.cache.push_back(CachedResource {
+            array,
+            bytes: bytes.to_vec(),
+            binding: binding.clone(),
+        });
     }
 
     fn bind(
@@ -249,6 +270,7 @@ impl Gpu {
                 size,
                 reuse: Some(i),
                 offset: None,
+                ..
             } => {
                 let b = previous.get(i).ok_or("Missing scene buffer")?.buffer()?;
                 if b.size() != size as u64 || !b.usage().contains(BufferUsages::STORAGE) {
@@ -256,11 +278,30 @@ impl Gpu {
                 }
                 Ok(Binding::Buffer(b.clone()))
             }
-            Resource::Storage { size, offset, .. } => buffer(
+            Resource::Storage {
                 size,
                 offset,
-                BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_SRC,
-            ),
+                immutable,
+                ..
+            } => {
+                let usage = BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_SRC;
+                if let Some(start) = offset.filter(|_| immutable && size <= CACHE_BUDGET) {
+                    let bytes = data
+                        .get(start..)
+                        .and_then(|rest| rest.get(..size))
+                        .ok_or("Truncated buffer")?;
+                    if let Some(i) = self.cache.iter().position(|entry| {
+                        matches!(entry.binding, Binding::Buffer(_)) && entry.bytes == bytes
+                    }) {
+                        return Ok(self.reuse(i));
+                    }
+                    let binding = buffer(size, offset, usage)?;
+                    self.remember(bytes, false, &binding);
+                    Ok(binding)
+                } else {
+                    buffer(size, offset, usage)
+                }
+            }
             Resource::Sampler { wrap, min, mag } => {
                 let [u, v, w] = wrap.map(|m| match m {
                     1000 => wgpu::AddressMode::Repeat,
@@ -348,7 +389,7 @@ impl Gpu {
                             .ok_or("Texture overflow")?;
                     }
                     let bytes = data.get(start..end).ok_or("Missing mip data")?;
-                    if let Some(i) = self.textures.iter().position(|entry| {
+                    if let Some(i) = self.cache.iter().position(|entry| {
                         let Binding::Texture(t, _) = &entry.binding else {
                             return false;
                         };
@@ -359,12 +400,9 @@ impl Gpu {
                             && t.mip_level_count() == levels
                             && entry.bytes == bytes
                     }) {
-                        let entry = self.textures.remove(i).unwrap();
-                        let binding = entry.binding.clone();
-                        self.textures.push_back(entry);
-                        return Ok(binding);
+                        return Ok(self.reuse(i));
                     }
-                    if bytes.len() <= TEXTURE_BUDGET {
+                    if bytes.len() <= CACHE_BUDGET {
                         source = Some(bytes);
                     }
                 }
@@ -413,15 +451,7 @@ impl Gpu {
                 });
                 let binding = Binding::Texture(texture, view);
                 if let Some(bytes) = source {
-                    while self.cache_bytes + bytes.len() > TEXTURE_BUDGET {
-                        self.cache_bytes -= self.textures.pop_front().unwrap().bytes.len();
-                    }
-                    self.cache_bytes += bytes.len();
-                    self.textures.push_back(CachedTexture {
-                        array,
-                        bytes: bytes.to_vec(),
-                        binding: binding.clone(),
-                    });
+                    self.remember(bytes, array, &binding);
                 }
                 Ok(binding)
             }
@@ -1317,7 +1347,7 @@ pub fn run(
         device,
         queue,
         query: rt,
-        textures: VecDeque::new(),
+        cache: VecDeque::new(),
         cache_bytes: 0,
         last_geometry: None,
         pipelines: HashMap::new(),
