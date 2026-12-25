@@ -236,7 +236,7 @@ export class WebGPUPathTracer {
 	readonly nativeDenoiseMs?: number;
 	takeNativePixels(): { base: Float32Array; irradiance: Float32Array; packed: { base: Uint16Array; irradiance: Uint16Array } } | null | undefined;
 	prepareNativeOidn( guides: readonly [ Texture, Texture ] | Promise<readonly [ Texture, Texture ]>,
-		createNetwork: ( device: GPUDevice, registerSpatial: ( code: string, blocks: number, lanes: number, matrixGroups?: number, tileScale?: number ) => void, metalMatrix: boolean ) => Promise<{ dispose(): void }>,
+		createNetwork: ( device: GPUDevice, registerSpatial: ( code: string, blocks: number, lanes: number, matrixGroups?: number, tileScale?: number, tileRows?: number ) => void, metalMatrix: boolean ) => Promise<{ dispose(): void }>,
 		preview: boolean, samples: number ): Promise<void>;
 	renderSampleAsync( options?: { present?: boolean; target?: number; lightingAt?: number } ): Promise<void | false | { base: Uint16Array; irradiance: Uint16Array }>;
 	renderSample( options?: { present?: boolean } ): void;

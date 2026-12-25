@@ -133,7 +133,21 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 
 		if ( this._compilePromiseList ) {
 
-			this._compilePromiseList.push( this.renderer.compileComputeAsync( node ).then( () => node ) );
+			if ( this.nativeTraversal && this.renderer.backend.device.adapterInfo?.vendor === 'apple' ) {
+
+				// Build WGSL only. Native recording updates bindings and dispatch
+				// sizes through Three, but only wgpu executes these compute nodes.
+				for ( const kernel of Array.isArray( node ) ? node : [ node ] ) {
+
+					this._compilePromiseList.push( this.renderer._nodes.getForComputeAsync( kernel ) );
+
+				}
+
+			} else {
+
+				this._compilePromiseList.push( this.renderer.compileComputeAsync( node ) );
+
+			}
 
 		} else {
 
@@ -187,10 +201,7 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 
 		if ( this.nativeTraversal && this.renderer.backend.device.adapterInfo?.vendor === 'apple' ) {
 
-			// Three has resolved the exact WGSL and layout. Let Metal compile it
-			// while the renderer prepares auxiliary textures and the OIDN graph.
-			const nodes = results.flatMap( result => result.value );
-			const programs = nodes.map( node => this.renderer._pipelines.get( node ).pipeline.computeProgram.code );
+			const programs = results.map( result => result.value.computeShader );
 			this.nativeTraversal.precompile( [ ...new Set( programs ) ] );
 
 		}

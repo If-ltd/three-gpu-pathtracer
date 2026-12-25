@@ -118,13 +118,13 @@ export async function recordOidn( device, textures, createNetwork, preview ) {
 		let right = x + tile.width, bottom = y + tile.height;
 		for ( let i = tail.length - 1; i >= 0; i -- ) {
 
-			const { params, grid, spatial: { blocks, lanes, tileScale } } = tail[ i ];
+			const { params, grid, spatial: { blocks, lanes, tileScale, tileRows } } = tail[ i ];
 			const [ width, height ] = params;
 			const left = x - x % 4;
 			params[ 8 ] = left;
 			params[ 9 ] = y;
 			grid[ 0 ] = Math.ceil( Math.ceil( ( right - left ) / 4 ) * blocks / lanes );
-			grid[ 1 ] = bottom - y;
+			grid[ 1 ] = Math.ceil( ( bottom - y ) / tileRows );
 			// Each 3x3 convolution needs one extra pixel on every side.
 			// The decoder reads its low-resolution input at floor(coord / 2).
 			x = Math.floor( Math.max( 0, x - 1 ) / tileScale );
@@ -156,7 +156,7 @@ export async function recordOidn( device, textures, createNetwork, preview ) {
 						// One Metal SIMD group covers 16 pixels and 32 channels.
 						const { blocks, lanes, matrixGroups } = current.spatial;
 						x = matrixGroups ? Math.ceil( width / 16 ) : Math.ceil( Math.ceil( width / 4 ) * blocks / lanes );
-						y = height;
+						y = Math.ceil( height / current.spatial.tileRows );
 						z = matrixGroups ?? 1;
 
 					}
@@ -225,7 +225,7 @@ export async function recordOidn( device, textures, createNetwork, preview ) {
 	};
 	// Both preparations have to retire before the owner can release its renderer.
 	const [ inputs, model ] = await Promise.allSettled( [
-		textures, createNetwork( recorder, ( code, blocks, lanes, matrixGroups, tileScale ) => spatial.set( code, { blocks, lanes, matrixGroups, tileScale } ) ),
+		textures, createNetwork( recorder, ( code, blocks, lanes, matrixGroups, tileScale, tileRows = 1 ) => spatial.set( code, { blocks, lanes, matrixGroups, tileScale, tileRows } ) ),
 	] );
 	if ( model.status === 'rejected' ) throw model.reason;
 	const network = model.value;

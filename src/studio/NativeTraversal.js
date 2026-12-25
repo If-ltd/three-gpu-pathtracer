@@ -244,11 +244,14 @@ function record( tracer, cache, query, scene, lightingAt, growAfterPreview ) {
 	}
 	const budget = tracer.frameBudget;
 	const compute = backend.compute;
+	const pipelines = tracer.renderer._pipelines;
+	const getForCompute = pipelines.getForCompute;
+	const metal = backend.device.adapterInfo?.vendor === 'apple';
 	let loopStart = - 1;
 	backend.compute = ( group, node, bindings, pipeline, size ) => {
 
 		if ( node === tracer.logicKernel.kernel ) loopStart = commands.length;
-		const code = pipeline.computeProgram.code;
+		const code = metal ? pipeline.computeShader : pipeline.computeProgram.code;
 		let program = programs.indexOf( code );
 		if ( program < 0 ) {
 
@@ -265,6 +268,18 @@ function record( tracer, cache, query, scene, lightingAt, growAfterPreview ) {
 	};
 	try {
 
+		if ( metal ) {
+
+			// Only during synchronous recording. Keep Three's node disposal
+			// registration, without inserting a dummy GPU pipeline in its cache.
+			pipelines.getForCompute = node => {
+
+				pipelines.get( node );
+				return tracer.renderer._nodes.getForCompute( node );
+
+			};
+
+		}
 		if ( lightingAt && tracer.adaptiveSampling && ! query ) tracer.frameBudget = Math.min( budget, PREVIEW_PATHS );
 		tracer.rayCount = 0;
 		const task = tracer.createRenderTask();
@@ -307,6 +322,7 @@ function record( tracer, cache, query, scene, lightingAt, growAfterPreview ) {
 
 		tracer.frameBudget = budget;
 		backend.compute = compute;
+		if ( metal ) pipelines.getForCompute = getForCompute;
 
 	}
 	const graph = { resources, programs, labels, commands, stages, counters: ids.get( tracer.sampleCountersStorage ),
