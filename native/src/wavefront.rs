@@ -78,6 +78,8 @@ struct Command {
 }
 #[derive(Deserialize)]
 struct Stage {
+    #[serde(default, rename = "growAfterPreview")]
+    grow_after_preview: bool,
     begin: usize,
     #[serde(rename = "loopStart")]
     loop_start: usize,
@@ -782,7 +784,18 @@ impl Plan {
             return Err("Output too large".into());
         }
         for (i, stage) in graph.stages.iter().enumerate() {
-            if (i > 0 && stage.begin + 3 != stage.loop_start)
+            let setup = stage.loop_start.checked_sub(stage.begin);
+            let invalid_setup = if stage.grow_after_preview {
+                i != 1
+                    || graph.stages.len() < 3
+                    || setup != Some(1)
+                    || stage.limit != graph.stages[0].limit
+                    || stage.capacity <= graph.stages[0].capacity
+                    || stage.capacity > size.width * size.height
+            } else {
+                i > 0 && setup != Some(3)
+            };
+            if invalid_setup
                 || !(stage.begin <= stage.loop_start
                     && stage.loop_start < stage.tally
                     && stage.tally < stage.end
@@ -876,7 +889,7 @@ impl Plan {
             };
             if !self.started {
                 let mut start = stage.begin;
-                if self.stage > 0 {
+                if self.stage > 0 && !stage.grow_after_preview {
                     // Classify and read only the active count before taking slots
                     // from the queue, exactly like Studio's _advanceAdaptiveStage.
                     start = stage.loop_start - 1;
@@ -953,9 +966,19 @@ impl Plan {
             }
             let count = word(&stats, if self.adaptive { 5 } else { 0 });
             stats[24..28].copy_from_slice(&stage.limit.to_le_bytes());
-            if self.adaptive && count >= stage.limit && self.stage + 1 < self.stages.len() {
-                self.stage += 1;
-                self.started = false;
+            // After the first preview only the added slots take pixels from
+            // the existing queue. Keep live paths and the adaptive limit intact.
+            let compact = request >= 2 && count >= request && count < target;
+            if self.adaptive
+                && let Some(next) = self.stages.get(self.stage + 1)
+            {
+                if count >= stage.limit {
+                    self.stage += 1 + usize::from(next.grow_after_preview);
+                    self.started = false;
+                } else if compact && next.grow_after_preview {
+                    self.stage += 1;
+                    self.started = false;
+                }
             }
             if self.adaptive && count >= self.stages.last().unwrap().limit {
                 self.active = 0;
@@ -964,7 +987,6 @@ impl Plan {
             let compute_ms = started.elapsed().as_secs_f64() * 1e3;
             // 0 = counts only, 1 = full presentation, >=2 = first sample
             // eligible for a packed lighting preview. Completion always wins.
-            let compact = request >= 2 && count >= request && count < target;
             if compact && self.planes.len() != 2 {
                 return Err("Lighting preview requires two planes".into());
             }
@@ -1002,6 +1024,9 @@ impl Plan {
             output.write_all(&(STATS as u32 + bytes + extra).to_le_bytes())?;
             output.write_all(&stats)?;
             let filter_start = Instant::now();
+            let mut filter_submit_ms = 0.0;
+            let mut filter_mapped_ms = 0.0;
+            let mut write_ms = 0.0;
             if send {
                 // Packed lighting has no row padding and uses half the space of
                 // two RGBA32F planes. Reuse the mapping across camera updates.
@@ -1048,7 +1073,13 @@ impl Plan {
                     }
                 }
                 gpu.queue.submit([encoder.finish()]);
+                if profile.is_some() {
+                    filter_submit_ms = filter_start.elapsed().as_secs_f64() * 1e3;
+                }
                 map(&gpu.device, frame)?;
+                if profile.is_some() {
+                    filter_mapped_ms = filter_start.elapsed().as_secs_f64() * 1e3;
+                }
                 if filtered {
                     if let Some(p) = profile.as_deref_mut() {
                         p.collect(&gpu.device)?;
@@ -1064,6 +1095,7 @@ impl Plan {
                         output.write_all(&size.width.to_le_bytes())?;
                         output.write_all(&size.height.to_le_bytes())?;
                     }
+                    let write_start = profile.as_ref().map(|_| Instant::now());
                     if compact || filtered {
                         output.write_all(&mapped[..bytes as usize])?;
                     } else if pitch == row {
@@ -1072,6 +1104,9 @@ impl Plan {
                         for line in mapped.chunks_exact(pitch as usize) {
                             output.write_all(&line[..row as usize])?
                         }
+                    }
+                    if let Some(start) = write_start {
+                        write_ms = start.elapsed().as_secs_f64() * 1e3;
                     }
                 }
                 frame.unmap();
@@ -1092,7 +1127,14 @@ impl Plan {
             }
             output.flush()?;
             if let Some(p) = profile {
-                p.log(serde_json::json!({"size":[size.width,size.height],"compute_ms":compute_ms,"wall_ms":started.elapsed().as_secs_f64()*1e3,"bytes":bytes,"target":target,"min":count,"stage":stage.limit,"active":self.active}))?;
+                p.log(serde_json::json!({
+                    "size": [size.width, size.height], "compute_ms": compute_ms,
+                    "wall_ms": started.elapsed().as_secs_f64() * 1e3,
+                    "bytes": bytes, "target": target, "min": count, "stage": stage.limit,
+                    "active": self.active, "capacity": stage.capacity,
+                    "frame_submit_ms": filter_submit_ms, "frame_write_ms": write_ms,
+                    "frame_wait_map_ms": filter_mapped_ms - filter_submit_ms,
+                }))?;
             }
             return Ok(());
         }
@@ -1280,6 +1322,8 @@ pub fn run(
                             .all(|p| p.pipeline.get_subgroup_size() == Some(32)),
                 );
                 reply[1] = 1; // Solid upload blocks, independent of the denoiser.
+                reply[2] =
+                    u8::from(!rt && gpu.device.adapter_info().backend == wgpu::Backend::Metal);
                 output.write_all(&reply)?;
                 output.flush()?;
                 continue;

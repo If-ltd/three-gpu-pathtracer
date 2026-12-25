@@ -157,11 +157,10 @@ async function copyTextures( uploads, packet, start ) {
 
 }
 
-// Preserve the first adaptive stage's preview sampling cadence. Only grow
-// the pool at a classification boundary, after all live paths have retired.
+// Keep the preview cadence independent of the larger continuation pool.
 const PREVIEW_PATHS = 65536;
 
-function record( tracer, cache, query, scene, lightingAt ) {
+function record( tracer, cache, query, scene, lightingAt, growAfterPreview ) {
 
 	const backend = tracer.renderer.backend;
 	const resources = [], programs = [], commands = [], stages = [], uploads = [], labels = [];
@@ -267,6 +266,7 @@ function record( tracer, cache, query, scene, lightingAt ) {
 		tracer.rayCount = 0;
 		const task = tracer.createRenderTask();
 		let begin = 0;
+		let growing = false;
 		for ( ;; ) {
 
 			task.next();
@@ -275,15 +275,28 @@ function record( tracer, cache, query, scene, lightingAt ) {
 			tracer._tallySamples();
 			const limit = tracer.adaptiveStage;
 			if ( begin && slots.length < 3 ) throw new Error( 'Missing adaptive pool bindings' );
-			stages.push( { begin, loopStart, tally, end: commands.length, limit, slots, capacity: tracer.rayCount } );
+			stages.push( { begin, loopStart, tally, end: commands.length, limit, slots, capacity: tracer.rayCount,
+				...( growing && { growAfterPreview: true } ) } );
 			slots = [];
 			if ( ! tracer.adaptiveSampling || limit >= tracer.maxSamples ) break;
 			begin = commands.length;
 			tracer.frameBudget = budget;
+			const pixels = tracer.outputTarget.width * tracer.outputTarget.height;
+			const requested = tracer._getRequestedSlotCount( pixels );
+			// The existing pool must hold both schedules. ResetSlots takes only
+			// the extra pixels off the queue without touching any live path.
+			growing = stages.length === 1 && growAfterPreview && lightingAt && lightingAt < limit &&
+				requested > tracer.rayCount && requested <= tracer.rayCapacity;
+			if ( growing ) {
+
+				tracer._applyBudget( pixels );
+				continue;
+
+			}
 			tracer._queueAdaptivePixels();
 			tracer.adaptiveStage = Math.min( tracer.maxSamples, limit * 2 );
 			tracer.rayCount = 0;
-			tracer._applyBudget( tracer.outputTarget.width * tracer.outputTarget.height );
+			tracer._applyBudget( pixels );
 
 		}
 
@@ -380,6 +393,7 @@ export class NativeTraversal {
 		this.programs = [];
 		this.metalMatrix = false;
 		this.compactUploads = false;
+		this.growAfterPreview = false;
 		this.geometryDirty = false;
 		this.cache = new Map();
 		this.reset();
@@ -391,7 +405,8 @@ export class NativeTraversal {
 		this.limit = null;
 		this.pixels = null;
 		this.filterMs = 0;
-		this.timing = { api: 'other', packetMs: 0, warmupWaitMs: 0, roundTripMs: 0, planMs: 0, stepMs: 0 };
+		this.timing = { api: 'other', packetMs: 0, warmupWaitMs: 0, roundTripMs: 0, planMs: 0, stepMs: 0,
+			batches: 0, previewFilterMs: 0, finalFilterMs: 0, frameUploadMs: 0 };
 		this.counts = { min: 0, max: 0, avg: 0 };
 
 	}
@@ -416,6 +431,7 @@ export class NativeTraversal {
 		if ( result.value.length !== 32 ) throw new Error( 'Invalid Metal warm-up response' );
 		this.metalMatrix = result.value[ 0 ] === 1;
 		this.compactUploads = result.value[ 1 ] === 1;
+		this.growAfterPreview = result.value[ 2 ] === 1;
 
 	}
 
@@ -465,7 +481,7 @@ export class NativeTraversal {
 		const generation = tracer._adaptiveGeneration;
 		const timing = this.timing;
 		const started = performance.now();
-		const plan = this.limit === tracer.maxSamples ? null : record( tracer, this.cache, this.worker.backend === 'ray-query', this.scene, lightingAt );
+		const plan = this.limit === tracer.maxSamples ? null : record( tracer, this.cache, this.worker.backend === 'ray-query', this.scene, lightingAt, this.growAfterPreview );
 		// A paused denoiser can consume the already uploaded final planes.
 		if ( ! plan && target > 0 && ( this.counts.convergedMin ?? this.counts.min ) >= target ) return true;
 		const programs = plan?.graph.programs;
@@ -504,6 +520,7 @@ export class NativeTraversal {
 		const submitted = performance.now();
 		const response = await this.worker.render( packet );
 		timing.roundTripMs += performance.now() - submitted;
+		timing.batches ++;
 		const frame = response.subarray( 0, - 16 );
 		const trailer = new DataView( response.buffer, response.byteOffset + frame.length, 16 );
 		if ( frame.length < 32 || trailer.getUint32( 0 ) !== 0x54494d45 ) throw new Error( 'Missing WaveFront TIME trailer' );
@@ -538,7 +555,10 @@ export class NativeTraversal {
 			const tag = header.getUint32( offset );
 			packed = tag === 0x4f494448; // OIDH: two final half-float planes
 			if ( ! packed && tag !== 0x4f49444e ) throw new Error( 'Missing native OIDN output' );
-			this.filterMs += header.getFloat32( offset + 4, true );
+			const filterMs = header.getFloat32( offset + 4, true );
+			this.filterMs += filterMs;
+			if ( compact && ! packed ) timing.previewFilterMs += filterMs;
+			else timing.finalFilterMs += filterMs;
 			if ( header.getUint32( offset + 8, true ) !== width || header.getUint32( offset + 12, true ) !== height ) {
 
 				throw new Error( 'Invalid native OIDN dimensions' );
@@ -556,6 +576,7 @@ export class NativeTraversal {
 			}
 			// The network already rounds the final result to binary16. Expand once
 			// for the renderer and reuse these exact values for the lighting cache.
+			const uploadStart = performance.now();
 			const pixels = new Float32Array( new Float16Array( frame.buffer, frame.byteOffset + offset, bytes / 2 ) );
 			const half = new Uint16Array( frame.buffer, frame.byteOffset + offset, bytes / 2 );
 			this.pixels = {
@@ -568,6 +589,7 @@ export class NativeTraversal {
 					{ offset: i * bytes, bytesPerRow: width * 16 }, [ width, height ] );
 
 			}
+			timing.frameUploadMs += performance.now() - uploadStart;
 			return true;
 
 		}

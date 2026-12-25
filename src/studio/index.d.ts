@@ -226,6 +226,10 @@ export class WebGPUPathTracer {
 		roundTripMs: number;
 		planMs: number;
 		stepMs: number;
+		batches: number;
+		previewFilterMs: number;
+		finalFilterMs: number;
+		frameUploadMs: number;
 	};
 	readonly nativeDenoiseMs?: number;
 	takeNativePixels(): { base: Float32Array; irradiance: Float32Array; packed: { base: Uint16Array; irradiance: Uint16Array } } | null | undefined;

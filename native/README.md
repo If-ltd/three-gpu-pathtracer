@@ -26,8 +26,8 @@ and packed resources. Subsequent requests have no payload. A reply contains
 the byte length, six Studio counters, stage and active pixel count, then
 optional tightly packed linear color and diffuse planes. A request of 0
 returns counters only, 1 requests RGBA32F and values of 2 or greater request
-an RGBA16F pair once that sample count is reached. Completion always returns
-RGBA32F for final display and denoising. Do not expose this shader interface to
+an RGBA16F pair once that sample count is reached. Completion returns RGBA32F or a pair of
+RGBA16F planes for packed, filtered lighting. Do not expose this shader interface to
 untrusted origins. The graph depends on the pinned Three binding ABI.
 
 Byte one of the precompile reply advertises compact uploads. When the graph
@@ -36,6 +36,12 @@ the remaining payload is shorter than the remaining output, read three u32s
 (literal word count, repeated word count, fill value), copy the literal words
 that follow, then emit the repeated value. Copy the equal-length tail directly.
 Older workers receive uncompressed packets.
+
+Byte two advertises in-place pool growth on Metal software traversal.
+The optional second stage marked `growAfterPreview` starts after returning
+the preview. It adds slots from the pixel queue, keeping the first stage's
+sample limit and live paths. Reaching that limit directly skips the growth
+stage and proceeds to the regular adaptive classification.
 
 For an A/B test, start the worker with `MODA_METAL_OIDN_MATRIX=1`.
 A compatible Apple Metal device advertises FP32 8×8 cooperative matrices
@@ -48,7 +54,11 @@ Set `MODA_WAVEFRONT_PROFILE` to a writable JSONL file path before starting
 a worker to time each dispatch on adapters with in-pass timestamp queries.
 Each appended row reports GPU time by program in `kernels_ms` and batch
 wall time, output bytes and progress in `batch`. Identical programs share
-the first label. Timing excludes the browser, graph setup and denoising.
+the first label. The frame timings separate encoding and submission
+(`frame_submit_ms`) from the wait for mapped results (`frame_wait_map_ms`).
+The wait includes GPU denoising and copies. Writing the mapped payload
+to the pipe is timed separately in `frame_write_ms`. OIDN dispatches appear under
+`oidn-*` in GPU timings. Browser work and graph setup are excluded.
 Leave the variable unset for normal rendering.
 
 The `--candidates` protocol is retained for isolated traversal tests and
