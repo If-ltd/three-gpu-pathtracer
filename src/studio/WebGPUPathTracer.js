@@ -1031,11 +1031,11 @@ export class WebGPUPathTracer {
 
 	}
 
-	async renderSampleAsync( { present = true, target = this.maxSamples, lightingAt } = {} ) {
+	async renderSampleAsync( { present = true, target = this.maxSamples, lightingAt, motionLighting = false } = {} ) {
 
 		const tracer = this._pathTracer;
 		if ( this.pause || ! tracer.nativeTraversal ) return this.renderSample( { present } );
-		const updated = await tracer.nativeTraversal.step( tracer, target, present, lightingAt );
+		const updated = await tracer.nativeTraversal.step( tracer, target, present, lightingAt, motionLighting );
 		if ( typeof updated === 'object' ) return updated;
 		// Counts-only replies have not submitted anything to the local WebGPU queue.
 		if ( ! updated ) return false;

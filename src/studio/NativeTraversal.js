@@ -525,7 +525,15 @@ export class NativeTraversal {
 
 	}
 
-	async step( tracer, target, present, lightingAt ) {
+	async step( tracer, target, present, lightingAt, motionLighting = false ) {
+
+		if ( motionLighting ) {
+
+			if ( ! tracer.captureDiffuse || lightingAt !== undefined ) throw new Error( 'Expected a two-plane motion capture' );
+			// The next still must upload the network again after a raw motion plan.
+			this.filter = null;
+
+		}
 
 		const generation = tracer._adaptiveGeneration;
 		const timing = this.timing;
@@ -556,7 +564,7 @@ export class NativeTraversal {
 			plan.uploads.push( ...this.filter.uploads );
 
 		}
-		const request = lightingAt ?? ( ! this.filter && present );
+		const request = motionLighting ? 0 : lightingAt ?? ( ! this.filter && present );
 		if ( plan ) {
 
 			plan.graph.timing = true;
@@ -586,7 +594,7 @@ export class NativeTraversal {
 
 			this.cache = plan.nextCache;
 			this.programs = programs;
-			this.uploadedNetwork = this.network;
+			this.uploadedNetwork = this.filter ? this.network : null;
 
 		}
 		if ( generation !== tracer._adaptiveGeneration ) return false;
@@ -648,7 +656,17 @@ export class NativeTraversal {
 				base: pixels.subarray( 0, bytes / 4 ), irradiance: pixels.subarray( bytes / 4 ),
 				packed: { base: half.subarray( 0, bytes / 4 ), irradiance: half.subarray( bytes / 4 ) },
 			};
-			for ( const [ i, plane ] of planes.entries() ) {
+			if ( motionLighting ) {
+
+			// Consume the resident renderer's linear output directly. Avoid a
+			// WebGPU upload followed by a second readback for the compositor.
+			const floats = new Float32Array( frame.buffer, frame.byteOffset + offset, 2 * bytes / 4 );
+			const half = new Uint16Array( new Float16Array( floats ).buffer );
+			timing.lightingBytes += 2 * bytes;
+			return { base: half.subarray( 0, bytes / 4 ), irradiance: half.subarray( bytes / 4 ) };
+
+		}
+		for ( const [ i, plane ] of planes.entries() ) {
 
 				backend.device.queue.writeTexture( { texture: backend.get( plane ).texture }, pixels,
 					{ offset: i * bytes, bytesPerRow: width * 16 }, [ width, height ] );
