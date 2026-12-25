@@ -30,6 +30,13 @@ an RGBA16F pair once that sample count is reached. Completion always returns
 RGBA32F for final display and denoising. Do not expose this shader interface to
 untrusted origins. The graph depends on the pinned Three binding ABI.
 
+For an A/B test, start the worker with `MODA_METAL_OIDN_MATRIX=1`.
+A compatible Apple Metal device advertises FP32 8×8 cooperative matrices
+in byte zero of the 32-byte precompile reply after confirming 32-lane
+subgroups. The renderer then pairs matrix convolutions with the matching
+weight layout. Leave this unset for the standard Metal convolution path.
+The option does not change traversal selection or browser rendering.
+
 Set `MODA_WAVEFRONT_PROFILE` to a writable JSONL file path before starting
 a worker to time each dispatch on adapters with in-pass timestamp queries.
 Each appended row reports GPU time by program in `kernels_ms` and batch

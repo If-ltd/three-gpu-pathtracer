@@ -1135,7 +1135,8 @@ pub fn run(
     let info = adapter.get_info();
     let matrix_features = wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX
         | wgpu::Features::COMPUTE_PIPELINE_SUBGROUP_SIZE;
-    let matrix = info.backend == wgpu::Backend::Metal
+    let matrix = std::env::var("MODA_METAL_OIDN_MATRIX").as_deref() == Ok("1")
+        && info.backend == wgpu::Backend::Metal
         && info.name.starts_with("Apple ")
         && adapter.features().contains(matrix_features)
         && adapter.cooperative_matrix_properties().iter().any(|p| {
