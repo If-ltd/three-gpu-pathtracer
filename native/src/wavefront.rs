@@ -199,6 +199,7 @@ impl Gpu {
         resource: Resource,
         data: &[u8],
         previous: &[Binding],
+        clear: Option<&mut wgpu::CommandEncoder>,
     ) -> Result<Binding> {
         let buffer = |size: usize, offset: Option<usize>, usage| -> Result<Binding> {
             if size == 0 || size > MAX_BYTES || size % 4 != 0 {
@@ -213,12 +214,21 @@ impl Gpu {
                     usage,
                 })
             } else {
-                self.device.create_buffer(&wgpu::BufferDescriptor {
+                let usage = if clear.is_some() {
+                    usage | BufferUsages::COPY_DST
+                } else {
+                    usage
+                };
+                let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: None,
                     size: size as u64,
                     usage,
                     mapped_at_creation: false,
-                })
+                });
+                if let Some(encoder) = clear {
+                    encoder.clear_buffer(&buffer, 0, None);
+                }
+                buffer
             };
             Ok(Binding::Buffer(b))
         };
@@ -785,6 +795,7 @@ impl Plan {
                     r,
                     data,
                     previous.as_ref().map_or(&[][..], |p| &p.resources[..]),
+                    None,
                 )
             })
             .collect::<Result<Vec<_>>>()?;

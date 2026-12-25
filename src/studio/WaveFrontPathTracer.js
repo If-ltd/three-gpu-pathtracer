@@ -15,7 +15,7 @@ import { CopyBufferKernel } from './compute/CopyBufferKernel.js';
 import { EquirectHdrInfoNode } from './EquirectHdrInfoNode.js';
 import { EquirectBackgroundInfo } from './EquirectBackgroundInfo.js';
 import { LightsInfoNode } from './LightsInfoNode.js';
-import { rayDataStruct, intersectionResultStruct, rayQueueStruct, PIXEL_QUEUE_HEADER } from './compute/wavefront/structs.js';
+import { rayDataStruct, intersectionResultStruct, shadowIntersectionResultStruct, rayQueueStruct, PIXEL_QUEUE_HEADER } from './compute/wavefront/structs.js';
 import { PathTracerBackend } from './PathTracerBackend.js';
 import { FILTER_GLOSSY_DISABLED } from './nodes/material.wgsl.js';
 import {
@@ -459,7 +459,7 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 		const rayIntersectionsStorage = new StorageBufferAttribute( capacity, intersectionResultStruct.getLength() );
 		rayIntersectionsStorage.name = 'Ray Intersections';
 
-		const shadowRayIntersectionsStorage = new StorageBufferAttribute( capacity, intersectionResultStruct.getLength() );
+		const shadowRayIntersectionsStorage = new StorageBufferAttribute( capacity, shadowIntersectionResultStruct.getLength() );
 		shadowRayIntersectionsStorage.name = 'Shadow Ray Intersections';
 
 		const copyCount = Math.min( count, previousCount );

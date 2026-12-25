@@ -51,8 +51,17 @@ impl Filter {
             return Err("Invalid OIDN graph size".into());
         }
         let mut resources = Self::inputs(gpu, graph.view.guides, &planes[0], data)?;
+        // Avoid deferring Metal activation buffer initialization to the first
+        // preview. Queue their zero fill while the CPU builds the filter graph.
+        // Weights and uniforms already carry data and must never be cleared.
+        let mut clear = (graph.early.is_some()
+            && gpu.device.adapter_info().backend == wgpu::Backend::Metal)
+            .then(|| gpu.device.create_command_encoder(&Default::default()));
         for entry in graph.resources {
-            resources.push(gpu.bind(None, entry, data, &[])?);
+            resources.push(gpu.bind(None, entry, data, &[], clear.as_mut())?);
+        }
+        if let Some(encoder) = clear {
+            gpu.queue.submit([encoder.finish()]);
         }
         let programs = gpu.programs(graph.programs)?;
         let mut filter = Self {
@@ -80,7 +89,7 @@ impl Filter {
             plane.create_view(&Default::default()),
         )];
         for guide in guides {
-            let binding = gpu.bind(None, guide, data, &[])?;
+            let binding = gpu.bind(None, guide, data, &[], None)?;
             let tex = binding.texture()?;
             if tex.size() != plane.size() || tex.format() != Format::Rgba8Unorm {
                 return Err("Invalid OIDN guide".into());

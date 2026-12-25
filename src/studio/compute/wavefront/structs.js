@@ -103,7 +103,11 @@ export const intersectionResultStruct = new StructTypeNode( {
 
 	indices: 'vec3u',
 
-	// shadow rays only: a face a bsdf ray would hit was passed
-	forwardBlocked: 'uint',
-
 }, 'TraceResult' );
+
+// Shadow traversal uses distance locally. The next WaveFront step needs
+// only visibility and the flag for a blocker along the BSDF path.
+export const shadowIntersectionResultStruct = new StructTypeNode( {
+	objectIndex: 'int',
+	forwardBlocked: 'uint',
+}, 'ShadowTraceResult' );
