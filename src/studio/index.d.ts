@@ -175,7 +175,7 @@ export class WebGPUPathTracer {
 	/** Moda pinned patch: combine steady-state wavefront dispatches into one submission. */
 	batchDispatches: boolean;
 	maxTransparentBounces: number;
-	motionPixels: Uint32Array | null;
+	motionTiles: Uint32Array | null;
 	maxSamples: number;
 	transmissiveBackground: TransmissiveBackgroundMode;
 	filterGlossyFactor: number;

@@ -92,8 +92,8 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 
 		// pixel indices waiting for a free path slot, sized to the resolution
 		this.pixelQueue = null;
-		this.motionPixels = null;
-		this.supportsMotionPixels = Boolean( pipelineShaders?.wavefront );
+		this.motionTiles = null;
+		this.supportsMotionTiles = Boolean( pipelineShaders?.wavefront );
 		this.selection = new StorageBufferAttribute( new Uint32Array( 1 ), 1 );
 
 		// reduction target for the per pixel sample counts, read back asynchronously
@@ -583,28 +583,30 @@ export class WaveFrontPathTracer extends PathTracerBackend {
         }
         // The first word is zero for the dense path. Keep one allocation across
 		// camera resets. A sparse view never enters a later adaptive stage.
-		const selected = this.motionPixels;
-		if ( selected && ( ! this.supportsMotionPixels || ! selected.length || selected.length > pixelCount || this.maxSamples > 16 ) ) {
+		const selected = this.motionTiles;
+		// One count followed by [mask, exclusive offset] per 4x4 block.
+		const words = 1 + 2 * Math.ceil( targetDimensions.x / 4 ) * Math.ceil( targetDimensions.y / 4 );
+		if ( selected && ( ! this.supportsMotionTiles || selected.length !== words || ! selected[ 0 ] || selected[ 0 ] > pixelCount || this.maxSamples > 16 ) ) {
 
 			throw new Error( 'Expected a single-stage Studio motion selection' );
 
 		}
-		if ( selected && this.selection.array.length <= selected.length ) {
+		if ( selected && this.selection.array.length < words ) {
 
 			this.selection.dispose();
-			this.selection = new StorageBufferAttribute( new Uint32Array( pixelCount + 1 ), 1 );
+			this.selection = new StorageBufferAttribute( new Uint32Array( words ), 1 );
 			populatePixelIndicesKernel.needsUpdate = true;
 
 		}
 		populatePixelIndicesKernel.selection = this.selection;
 		if ( selected || this.selection.array[ 0 ] ) {
 
-			this.selection.array[ 0 ] = selected ? selected.length : 0;
-			if ( selected ) this.selection.array.set( selected, 1 );
+			if ( selected ) this.selection.array.set( selected );
+			else this.selection.array[ 0 ] = 0;
 			this.selection.needsUpdate = true;
 
 		}
-		this.activePixelCount = selected ? selected.length : pixelCount;
+		this.activePixelCount = selected ? selected[ 0 ] : pixelCount;
         this.adaptiveStage = this.adaptiveSampling ? Math.min(16, this.maxSamples) : this.maxSamples;
         if (this.adaptiveSampling) {
             if (!this.adaptiveMoments || this.adaptiveMoments.width !== targetDimensions.x * 2 || this.adaptiveMoments.height !== targetDimensions.y) {

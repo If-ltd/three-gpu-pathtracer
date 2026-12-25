@@ -20,6 +20,8 @@ const METAL_LIGHTING_STEPS: usize = 2 * STEPS;
 struct Graph {
     #[serde(default, rename = "sparseLighting")]
     sparse_lighting: bool,
+    #[serde(default, rename = "motionLighting")]
+    motion_lighting: bool,
     #[serde(rename = "uploadBytes")]
     upload_bytes: Option<usize>,
     #[serde(default)]
@@ -153,6 +155,7 @@ struct Gpu {
     cache_bytes: usize,
     last_geometry: Option<Arc<Geometry>>,
     pipelines: HashMap<String, Program>,
+    preview_pipeline: std::sync::OnceLock<wgpu::ComputePipeline>,
 }
 
 impl Gpu {
@@ -626,19 +629,26 @@ struct LightingPreview {
     packed: wgpu::Buffer,
 }
 impl LightingPreview {
-    fn new(device: &Device, planes: &[wgpu::Texture], bytes: u32) -> Self {
+    fn pipeline(device: &Device) -> wgpu::ComputePipeline {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Lighting preview"),
             source: wgpu::ShaderSource::Wgsl(include_str!("lighting-preview.wgsl").into()),
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("Pack lighting"),
             layout: None,
             module: &module,
             entry_point: Some("main"),
             compilation_options: Default::default(),
             cache: None,
-        });
+        })
+    }
+    fn new(gpu: &Gpu, planes: &[wgpu::Texture], bytes: u32) -> Self {
+        let device = &gpu.device;
+        let pipeline = gpu
+            .preview_pipeline
+            .get_or_init(|| Self::pipeline(device))
+            .clone();
         let packed = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: bytes.into(),
@@ -721,6 +731,7 @@ fn sparse_lighting(data: &[u8]) -> Option<Vec<u8>> {
 
 struct Plan {
     sparse_lighting: bool,
+    motion_lighting: bool,
     timing: bool,
     filter: Option<oidn::Filter>,
     programs: Vec<Program>,
@@ -895,6 +906,11 @@ impl Plan {
                 return Err("Invalid stage".into());
             }
         }
+        if graph.motion_lighting
+            && (planes.len() != 2 || graph.oidn.is_some() || graph.oidn_update.is_some())
+        {
+            return Err("Expected two unfiltered motion planes".into());
+        }
         Ok(Self {
             programs,
             filter: match (graph.oidn, graph.oidn_update) {
@@ -925,6 +941,7 @@ impl Plan {
             adaptive: graph.adaptive,
             timing: graph.timing,
             sparse_lighting: graph.sparse_lighting,
+            motion_lighting: graph.motion_lighting,
         })
     }
     fn step(
@@ -1060,7 +1077,8 @@ impl Plan {
             stats[24..28].copy_from_slice(&stage.limit.to_le_bytes());
             // After the first preview only the added slots take pixels from
             // the existing queue. Keep live paths and the adaptive limit intact.
-            let compact = request >= 2 && count >= request && count < target;
+            let compact = (request >= 2 && count >= request && count < target)
+                || (self.motion_lighting && count >= target);
             if self.adaptive
                 && let Some(next) = self.stages.get(self.stage + 1)
             {
@@ -1101,7 +1119,7 @@ impl Plan {
             };
             // Bound cancellation latency. Never skip a requested preview or
             // convergence check. Profiling retains individual dispatch intervals.
-            if self.filter.is_some()
+            if (self.filter.is_some() || self.motion_lighting)
                 && !send
                 && profile.is_none()
                 && batches < if long_batch { 3 } else { 4 }
@@ -1150,9 +1168,9 @@ impl Plan {
                         p.resolve(&mut encoder);
                     }
                 } else if compact {
-                    let preview = self.preview.get_or_insert_with(|| {
-                        LightingPreview::new(&gpu.device, &self.planes, bytes)
-                    });
+                    let preview = self
+                        .preview
+                        .get_or_insert_with(|| LightingPreview::new(gpu, &self.planes, bytes));
                     preview.encode(&mut encoder, frame, size);
                 } else {
                     for (i, plane) in self.planes.iter().enumerate() {
@@ -1351,6 +1369,7 @@ pub fn run(
         cache_bytes: 0,
         last_geometry: None,
         pipelines: HashMap::new(),
+        preview_pipeline: Default::default(),
     };
     let mut sessions = HashMap::new();
     let mut initial = Some(vertices);

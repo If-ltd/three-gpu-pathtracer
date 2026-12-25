@@ -568,6 +568,7 @@ export class NativeTraversal {
 		if ( plan ) {
 
 			plan.graph.timing = true;
+			if ( motionLighting ) plan.graph.motionLighting = true;
 			if ( this.growAfterPreview && this.filter && lightingAt ) plan.graph.sparseLighting = true;
 
 		}
@@ -666,7 +667,9 @@ export class NativeTraversal {
 			return true;
 
 		}
-		if ( lightingAt !== undefined && tracer.captureDiffuse && frame.length === offset + bytes ) {
+		if ( ( motionLighting || lightingAt !== undefined ) && tracer.captureDiffuse && frame.length === offset + bytes ) {
+
+			if ( motionLighting ) timing.lightingBytes += bytes;
 
 			const base = new Uint16Array( frame.buffer, frame.byteOffset + offset, width * height * 4 );
 			const irradiance = new Uint16Array( frame.buffer, base.byteOffset + base.byteLength, base.length );

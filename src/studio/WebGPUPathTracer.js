@@ -381,9 +381,9 @@ export class WebGPUPathTracer {
 	 * @type {Texture|null}
 	 * @readonly
 	 */
-	set motionPixels( pixels ) {
+	set motionTiles( pixels ) {
 
-		this._pathTracer.motionPixels = pixels;
+		this._pathTracer.motionTiles = pixels;
 
 	}
 
