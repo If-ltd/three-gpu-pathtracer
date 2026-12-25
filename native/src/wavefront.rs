@@ -12,6 +12,9 @@ mod oidn;
 const MAX_BYTES: usize = 512 << 20;
 const STATS: u64 = 32;
 const STEPS: usize = 32;
+// A few long paths can outlive the first two-sample motion batch.
+// Recheck completion before charging the full slot pool another 32 passes.
+const MOTION_TAIL_STEPS: usize = 4;
 // Keep the first preview and profiling boundaries intact. Once lighting is
 // visible, amortize the Metal counter read across two dispatch sequences.
 const METAL_LIGHTING_STEPS: usize = 2 * STEPS;
@@ -963,6 +966,7 @@ impl Plan {
             && !gpu.query
             && gpu.device.adapter_info().backend == wgpu::Backend::Metal;
         let mut batches = 0;
+        let mut motion_tail = false;
         loop {
             batches += 1;
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -1042,6 +1046,8 @@ impl Plan {
                     stage.loop_start..stage.tally,
                     if long_batch && batches == 1 {
                         METAL_LIGHTING_STEPS
+                    } else if motion_tail {
+                        MOTION_TAIL_STEPS
                     } else {
                         STEPS
                     },
@@ -1074,6 +1080,9 @@ impl Plan {
                 stats[20..24].copy_from_slice(&self.stages.last().unwrap().limit.to_le_bytes());
             }
             let count = word(&stats, if self.adaptive { 5 } else { 0 });
+            motion_tail = self.motion_lighting
+                && count.checked_add(1) == Some(target)
+                && u64::from(word(&stats, 2)) * 100 >= u64::from(pixels) * u64::from(target) * 99;
             stats[24..28].copy_from_slice(&stage.limit.to_le_bytes());
             // After the first preview only the added slots take pixels from
             // the existing queue. Keep live paths and the adaptive limit intact.
