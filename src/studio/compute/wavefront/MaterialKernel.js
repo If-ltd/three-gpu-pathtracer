@@ -29,6 +29,7 @@ export class MaterialKernel extends ComputeKernel {
 
 			risk: storage( new StorageBufferAttribute( new Uint32Array( 1 ), 1 ), 'uint' ),
 			seed: uniform( 0, 'uint' ),
+			centerPrimary: uniform( 0, 'uint' ),
 			targetDimensions: uniform( new Vector2() ),
 			maxSamples: uniform( 0, 'uint' ),
 			rayCount: uniform( 0, 'uint' ),

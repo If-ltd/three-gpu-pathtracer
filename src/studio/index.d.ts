@@ -1,4 +1,4 @@
-import { Camera, Scene, Texture, ExternalTexture } from 'three';
+import { Material, Camera, Scene, Texture, ExternalTexture } from 'three';
 import { WebGPURenderer } from 'three/webgpu';
 
 interface TraversalWorker {
@@ -175,7 +175,13 @@ export class WebGPUPathTracer {
 	/** Moda pinned patch: combine steady-state wavefront dispatches into one submission. */
 	batchDispatches: boolean;
 	maxTransparentBounces: number;
-	motionTiles: Uint32Array | null;
+	motionPass: { width: number; height: number; count: number; trace( queue: GPUBuffer, hits: GPUBuffer, slots: number ): void } | null;
+	createMotionSurface(): {
+		device: GPUDevice; triangles: Uint32Array; attributes: Float32Array; transforms: Uint32Array;
+		materials: Material[]; stride: number; normal: number; uv: number;
+		selection( width: number, height: number ): GPUBuffer;
+		texture( target: Texture ): GPUTexture;
+	};
 	maxSamples: number;
 	transmissiveBackground: TransmissiveBackgroundMode;
 	filterGlossyFactor: number;

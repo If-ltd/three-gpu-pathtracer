@@ -92,7 +92,7 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 
 		// pixel indices waiting for a free path slot, sized to the resolution
 		this.pixelQueue = null;
-		this.motionTiles = null;
+		this.motionPass = null;
 		this.supportsMotionTiles = Boolean( pipelineShaders?.wavefront );
 		this.selection = new StorageBufferAttribute( new Uint32Array( 1 ), 1 );
 
@@ -136,7 +136,7 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 
 		if ( this._compilePromiseList ) {
 
-			if ( this.nativeTraversal && this.renderer.backend.device.adapterInfo?.vendor === 'apple' ) {
+			if ( this.nativeTraversal && ! this.motionPass && this.renderer.backend.device.adapterInfo?.vendor === 'apple' ) {
 
 				// Build WGSL only. Native recording updates bindings and dispatch
 				// sizes through Three, but only wgpu executes these compute nodes.
@@ -202,7 +202,7 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 		const failed = results.find( result => result.status === 'rejected' );
 		if ( failed ) throw failed.reason;
 
-		if ( this.nativeTraversal && this.renderer.backend.device.adapterInfo?.vendor === 'apple' ) {
+		if ( this.nativeTraversal && ! this.motionPass && this.renderer.backend.device.adapterInfo?.vendor === 'apple' ) {
 
 			const programs = results.map( result => result.value.computeShader );
 			this.nativeTraversal.precompile( [ ...new Set( programs ) ] );
@@ -370,6 +370,7 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 		this.sampleCountersStorage.dispose();
 		this.pixelQueue?.dispose();
 		this.selection.dispose();
+		this.motionBuffer?.dispose();
 		this.outputStorage?.dispose();
         this.adaptiveMoments?.dispose(); this.adaptiveRisk?.dispose(); this.adaptiveTargets?.dispose();
         this.adaptiveSamplingKernel.dispose(); this.clearAdaptiveQueueKernel.dispose();
@@ -545,6 +546,21 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 
 	}
 
+	motionSelection( width, height ) {
+
+		const words = 1 + 2 * Math.ceil( width / 4 ) * Math.ceil( height / 4 );
+		if ( ! this.motionBuffer || this.motionBuffer.array.length < words ) {
+
+			this.motionBuffer?.dispose();
+			this.motionBuffer = new StorageBufferAttribute( new Uint32Array( words ), 1 );
+
+		}
+		const STORAGE_ATTRIBUTE = 3; // Three AttributeType.STORAGE
+		this.renderer._attributes.update( this.motionBuffer, STORAGE_ATTRIBUTE );
+		return this.renderer.backend.get( this.motionBuffer ).buffer;
+
+	}
+
 	*createRenderTask() {
 
 		const {
@@ -581,32 +597,23 @@ export class WaveFrontPathTracer extends PathTracerBackend {
             }
             logicKernel.diffuseTarget = this.diffuseTarget;
         }
-        // The first word is zero for the dense path. Keep one allocation across
-		// camera resets. A sparse view never enters a later adaptive stage.
-		const selected = this.motionTiles;
-		// One count followed by [mask, exclusive offset] per 4x4 block.
-		const words = 1 + 2 * Math.ceil( targetDimensions.x / 4 ) * Math.ceil( targetDimensions.y / 4 );
-		if ( selected && ( ! this.supportsMotionTiles || selected.length !== words || ! selected[ 0 ] || selected[ 0 ] > pixelCount || this.maxSamples > 16 ) ) {
+		const motion = this.motionPass;
+		if ( motion && ( ! this.supportsMotionTiles || ! this.motionBuffer || motion.width !== targetDimensions.x ||
+			motion.height !== targetDimensions.y || motion.count < 1 || motion.count > pixelCount || this.maxSamples !== 1 ) ) {
 
-			throw new Error( 'Expected a single-stage Studio motion selection' );
+			throw new Error( 'Invalid G-buffer view for WaveFront' );
 
 		}
-		if ( selected && this.selection.array.length < words ) {
+		const selection = motion ? this.motionBuffer : this.selection;
+		if ( populatePixelIndicesKernel.selection !== selection ) {
 
-			this.selection.dispose();
-			this.selection = new StorageBufferAttribute( new Uint32Array( words ), 1 );
+			populatePixelIndicesKernel.selection = selection;
 			populatePixelIndicesKernel.needsUpdate = true;
 
 		}
-		populatePixelIndicesKernel.selection = this.selection;
-		if ( selected || this.selection.array[ 0 ] ) {
-
-			if ( selected ) this.selection.array.set( selected );
-			else this.selection.array[ 0 ] = 0;
-			this.selection.needsUpdate = true;
-
-		}
-		this.activePixelCount = selected ? selected[ 0 ] : pixelCount;
+		this.activePixelCount = motion ? motion.count : pixelCount;
+		let primary = motion && ! this._compilePromiseList;
+		if ( this.supportsMotionTiles ) materialKernel.centerPrimary = motion ? 1 : 0;
         this.adaptiveStage = this.adaptiveSampling ? Math.min(16, this.maxSamples) : this.maxSamples;
         if (this.adaptiveSampling) {
             if (!this.adaptiveMoments || this.adaptiveMoments.width !== targetDimensions.x * 2 || this.adaptiveMoments.height !== targetDimensions.y) {
@@ -749,7 +756,17 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 					rayDispatchConverter.kernel, traceRayKernel.kernel,
 					shadowDispatchConverter.kernel, traceShadowRayKernel.kernel,
 				];
-				if ( batch ) {
+				if ( primary ) {
+
+					// Only the first queue consists entirely of camera rays. All
+					// transmitted, alpha continuation and secondary rays use the BVH.
+					const start = batch ? [ logicKernel.kernel, ...computeList.slice( 2, - 4 ) ] : computeList.slice( 0, - 4 );
+					this._compute( start );
+					const backend = this.renderer.backend;
+					motion.trace( backend.get( rayQueue ).buffer, backend.get( rayIntersectionsStorage ).buffer, rayCount );
+					primary = false;
+
+				} else if ( batch ) {
 
 					this._compute( [ logicKernel.kernel, ...computeList.slice( 2 ) ] );
 
@@ -771,7 +788,7 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 	// only happens when asked for.
 	getSampleCountsAsync() {
 
-		if ( this.nativeTraversal ) return Promise.resolve( this.nativeTraversal.counts );
+		if ( this.nativeTraversal && ! this.motionPass ) return Promise.resolve( this.nativeTraversal.counts );
 
 		// share the in flight measurement rather than dispatching another
 		if ( this._samplesPromise === null ) {
