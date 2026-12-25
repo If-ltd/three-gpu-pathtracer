@@ -403,6 +403,8 @@ export class WebGPUPathTracer {
 		const buffer = storage.materials.proxyNode.value.array;
 		const properties = new Float32Array( buffer.buffer, buffer.byteOffset, buffer.length );
 		const stride = structs.attributes.getLength();
+		const transformStride = structs.transform.getLength();
+		const materialStride = structs.material.getLength();
 		const member = name => structs.attributes.membersLayout.findIndex( item => item.name === name ) * 4;
 		const normal = member( 'normal' ), uv = member( 'uv' );
 		const triangles = new Uint32Array( packed.length / 12 * 16 );
@@ -411,13 +413,13 @@ export class WebGPUPathTracer {
 		for ( let i = 0, j = 0; i < packed.length; i += 12, j += 16 ) {
 
 			const object = packed[ i + 3 ], triangle = packed[ i + 7 ];
-			const transform = object * structs.transform.getLength();
+			const transform = object * transformStride;
 			const material = transforms[ transform + 33 ];
 			triangles.set( packed.subarray( i, i + 12 ), j );
 			for ( let k = 3; k < 12; k += 4 ) triangles[ j + k ] = vertices[ triangle * 12 + k ];
 			triangles[ j + 12 ] = object;
 			triangles[ j + 13 ] = material;
-			floats[ j + 14 ] = properties[ material * structs.material.getLength() + 52 ];
+			floats[ j + 14 ] = properties[ material * materialStride + 52 ];
 			if ( ! i || packed[ i - 9 ] !== object ) {
 
 				matrix.fromArray( new Float32Array( transforms.buffer, transforms.byteOffset, transforms.length ), transform );
