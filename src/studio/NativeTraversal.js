@@ -157,7 +157,11 @@ async function copyTextures( uploads, packet, start ) {
 
 }
 
-function record( tracer, cache, query, scene ) {
+// Preserve the first adaptive stage's preview sampling cadence. Only grow
+// the pool at a classification boundary, after all live paths have retired.
+const PREVIEW_PATHS = 65536;
+
+function record( tracer, cache, query, scene, lightingAt ) {
 
 	const backend = tracer.renderer.backend;
 	const resources = [], programs = [], commands = [], stages = [], uploads = [], labels = [];
@@ -236,6 +240,7 @@ function record( tracer, cache, query, scene ) {
 		return add( { kind: 'sampler', wrap: [ t.wrapS, t.wrapT, t.wrapR ?? 1001 ], min: t.minFilter, mag: t.magFilter } );
 
 	}
+	const budget = tracer.frameBudget;
 	const compute = backend.compute;
 	let loopStart = - 1;
 	backend.compute = ( group, node, bindings, pipeline, size ) => {
@@ -258,6 +263,7 @@ function record( tracer, cache, query, scene ) {
 	};
 	try {
 
+		if ( lightingAt && tracer.adaptiveSampling && ! query ) tracer.frameBudget = Math.min( budget, PREVIEW_PATHS );
 		tracer.rayCount = 0;
 		const task = tracer.createRenderTask();
 		let begin = 0;
@@ -273,6 +279,7 @@ function record( tracer, cache, query, scene ) {
 			slots = [];
 			if ( ! tracer.adaptiveSampling || limit >= tracer.maxSamples ) break;
 			begin = commands.length;
+			tracer.frameBudget = budget;
 			tracer._queueAdaptivePixels();
 			tracer.adaptiveStage = Math.min( tracer.maxSamples, limit * 2 );
 			tracer.rayCount = 0;
@@ -282,6 +289,7 @@ function record( tracer, cache, query, scene ) {
 
 	} finally {
 
+		tracer.frameBudget = budget;
 		backend.compute = compute;
 
 	}
@@ -457,7 +465,7 @@ export class NativeTraversal {
 		const generation = tracer._adaptiveGeneration;
 		const timing = this.timing;
 		const started = performance.now();
-		const plan = this.limit === tracer.maxSamples ? null : record( tracer, this.cache, this.worker.backend === 'ray-query', this.scene );
+		const plan = this.limit === tracer.maxSamples ? null : record( tracer, this.cache, this.worker.backend === 'ray-query', this.scene, lightingAt );
 		// A paused denoiser can consume the already uploaded final planes.
 		if ( ! plan && target > 0 && ( this.counts.convergedMin ?? this.counts.min ) >= target ) return true;
 		const programs = plan?.graph.programs;
