@@ -427,30 +427,41 @@ impl Gpu {
     // Front-load independent Metal compilations. The cache is shared by both
     // sessions, while validation scopes belong to the compiling thread.
     fn programs(&mut self, sources: Vec<String>) -> Result<Vec<Program>> {
-        let missing: Vec<_> = sources
+        let mut missing: Vec<_> = sources
             .iter()
             .filter(|s| !self.pipelines.contains_key(*s))
             .collect();
         if !missing.is_empty() {
             let workers = if cfg!(target_os = "macos") { 4 } else { 1 };
-            let chunk = missing.len().div_ceil(workers);
+            // A pair of large adjacent traversal programs used to serialize
+            // in one chunk. Start the longest sources first on separate workers.
+            // The cache key remains the complete source, independent of job order.
+            if workers > 1 {
+                missing.sort_unstable_by_key(|s| std::cmp::Reverse((s.len(), s.as_str())));
+                missing.dedup();
+            }
             let device = &self.device;
             let query = self.query;
-            let compile = |batch: &[&String]| {
-                batch
+            let compile = |first: usize| {
+                missing
                     .iter()
-                    .map(|source| Self::compile(device, query, source).map_err(|e| e.to_string()))
+                    .skip(first)
+                    .step_by(workers)
+                    .map(|source| {
+                        Self::compile(device, query, source)
+                            .map(|program| ((*source).clone(), program))
+                            .map_err(|e| e.to_string())
+                    })
                     .collect::<std::result::Result<Vec<_>, String>>()
             };
-            let compiled = if missing.len() == chunk {
-                compile(&missing)?
+            let compiled = if workers == 1 || missing.len() == 1 {
+                compile(0)?
             } else {
                 std::thread::scope(|scope| {
-                    let jobs: Vec<_> = missing
-                        .chunks(chunk)
-                        .map(|batch| scope.spawn(move || compile(batch)))
+                    let jobs: Vec<_> = (1..workers.min(missing.len()))
+                        .map(|first| scope.spawn(move || compile(first)))
                         .collect();
-                    let mut programs = Vec::new();
+                    let mut programs = compile(0)?;
                     for job in jobs {
                         programs.extend(job.join().map_err(|_| "Metal compiler thread failed")??);
                     }
@@ -460,8 +471,7 @@ impl Gpu {
             if self.pipelines.len() + missing.len() > PIPELINE_LIMIT {
                 self.pipelines.retain(|key, _| sources.contains(key));
             }
-            self.pipelines
-                .extend(missing.into_iter().cloned().zip(compiled));
+            self.pipelines.extend(compiled);
         }
         Ok(sources.iter().map(|s| self.pipelines[s].clone()).collect())
     }
@@ -1377,22 +1387,33 @@ pub fn run(
                 if sources.is_empty() || sources.len() > 64 {
                     return Err("Invalid shader count".into());
                 }
-                let programs = gpu.programs(sources)?;
+                // Standard Metal needs only the device capabilities to record
+                // OIDN. Overlap recording and packet preparation with compilation.
+                // The ordered command loop cannot run a graph before compilation
+                // succeeds. Matrix mode still needs the actual subgroup sizes.
+                let metal = gpu.device.adapter_info().backend == wgpu::Backend::Metal;
+                let overlap = metal && !matrix;
+                let mut sources = sources;
+                let mut reply = [0; STATS as usize];
+                if !overlap {
+                    let programs = gpu.programs(std::mem::take(&mut sources))?;
+                    reply[0] = u8::from(
+                        matrix
+                            && programs
+                                .iter()
+                                .all(|p| p.pipeline.get_subgroup_size() == Some(32)),
+                    );
+                }
                 output.write_all(&(STATS as u32).to_le_bytes())?;
                 // Warm-up has no counters. Advertise native Metal support only
                 // after creating this device. Older workers return all zeros.
-                let mut reply = [0; STATS as usize];
-                reply[0] = u8::from(
-                    matrix
-                        && programs
-                            .iter()
-                            .all(|p| p.pipeline.get_subgroup_size() == Some(32)),
-                );
                 reply[1] = 1; // Solid upload blocks, independent of the denoiser.
-                reply[2] =
-                    u8::from(!rt && gpu.device.adapter_info().backend == wgpu::Backend::Metal);
+                reply[2] = u8::from(!rt && metal);
                 output.write_all(&reply)?;
                 output.flush()?;
+                if overlap {
+                    gpu.programs(sources)?;
+                }
                 continue;
             }
             let plan_start = Instant::now();

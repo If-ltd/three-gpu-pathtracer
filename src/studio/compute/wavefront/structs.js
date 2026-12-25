@@ -95,13 +95,11 @@ export const intersectionResultStruct = new StructTypeNode( {
 	barycoord: 'vec3f',
 	objectIndex: 'int',
 
-	position: 'vec3f',
-	dist: 'float',
-
 	normal: 'vec3f',
 	side: 'float',
 
 	indices: 'vec3u',
+	dist: 'float',
 
 }, 'TraceResult' );
 

@@ -302,7 +302,8 @@ export class LogicKernel extends ComputeKernel {
 
 							let ruv = ${ rand3 }( ${ RNG_INDEX_DIRECT_LIGHT_SAMPLE } );
 							var selectionPdf = 0.0;
-							let lightIndex = ${ selectLightFn }( hitResult.position, envWeight, ruv.x, &selectionPdf );
+							let hitPosition = input.origin + input.direction * hitResult.dist;
+							let lightIndex = ${ selectLightFn }( hitPosition, envWeight, ruv.x, &selectionPdf );
 							if ( selectionPdf > 0.0 ) {
 
 								var lightRec: ${ lightRecordStruct };
@@ -318,7 +319,7 @@ export class LogicKernel extends ComputeKernel {
 
 								} else {
 
-									lightRec = ${ randomLightSampleFn }( lightIndex, hitResult.position, ruv.yz );
+									lightRec = ${ randomLightSampleFn }( lightIndex, hitPosition, ruv.yz );
 
 								}
 

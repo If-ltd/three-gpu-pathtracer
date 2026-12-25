@@ -30,6 +30,12 @@ an RGBA16F pair once that sample count is reached. Completion returns RGBA32F or
 RGBA16F planes for packed, filtered lighting. Do not expose this shader interface to
 untrusted origins. The graph depends on the pinned Three binding ABI.
 
+On standard Metal the precompile reply reports device capabilities before
+compilation finishes. The ordered worker compiles the exact sources into its
+device cache before processing the next request. Any outstanding compile time
+can therefore appear in the first render round trip. Matrix mode still waits
+for subgroup validation before replying.
+
 Byte one of the precompile reply advertises compact uploads. When the graph
 includes `uploadBytes`, offsets are relative to the expanded payload. While
 the remaining payload is shorter than the remaining output, read three u32s

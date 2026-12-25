@@ -106,6 +106,37 @@ export async function recordOidn( device, textures, createNetwork, preview ) {
 	};
 	const grid = ( w, h ) => [ Math.ceil( w / 8 ), Math.ceil( h / 8 ), 1 ];
 	const spatial = new Map();
+	// Track only the contiguous chain before the tile's inverse transfer.
+	// Encoder skip connections and everything before the last pool run in full.
+	const tail = [];
+	let lastBindings;
+	function cropTile( _, __, tile ) {
+
+		if ( ! tail.length || tail.at( - 1 ).end !== commands.length - 1 ) return;
+		// Inverse transfer group 1, binding 4 is the output origin in the input tile.
+		let [ x, y ] = lastBindings[ 1 ][ 4 ].dimensions();
+		let right = x + tile.width, bottom = y + tile.height;
+		for ( let i = tail.length - 1; i >= 0; i -- ) {
+
+			const { params, grid, spatial: { blocks, lanes, tileScale } } = tail[ i ];
+			const [ width, height ] = params;
+			const left = x - x % 4;
+			params[ 8 ] = left;
+			params[ 9 ] = y;
+			grid[ 0 ] = Math.ceil( Math.ceil( ( right - left ) / 4 ) * blocks / lanes );
+			grid[ 1 ] = bottom - y;
+			// Each 3x3 convolution needs one extra pixel on every side.
+			// The decoder reads its low-resolution input at floor(coord / 2).
+			x = Math.floor( Math.max( 0, x - 1 ) / tileScale );
+			y = Math.floor( Math.max( 0, y - 1 ) / tileScale );
+			right = Math.ceil( Math.min( width, right + 1 ) / tileScale );
+			bottom = Math.ceil( Math.min( height, bottom + 1 ) / tileScale );
+
+		}
+		tail.length = 0;
+
+	}
+
 	const pipeline = ( { compute } ) => ( { id: program( compute.module.code ), spatial: spatial.get( compute.module.code ), getBindGroupLayout: i => i } );
 	const encoder = {
 		beginComputePass() {
@@ -129,8 +160,21 @@ export async function recordOidn( device, textures, createNetwork, preview ) {
 						z = matrixGroups ?? 1;
 
 					}
-					commands.push( { program: current.id, grid: [ x, y, z ],
-						groups: groups.map( group => group.map( b => b.id() ) ) } );
+					const grid = [ x, y, z ];
+					lastBindings = groups;
+					const bindings = groups.map( group => group.map( b => b.id() ) );
+					if ( current.spatial?.tileScale ) {
+
+						// Equal-sized tiles share the original uniform. Give each
+						// dispatch a private origin, including alignment padding.
+						const params = new Uint32Array( 12 );
+						params.set( groups[ 0 ].at( - 1 ).dimensions() );
+						bindings[ 0 ][ bindings[ 0 ].length - 1 ] = add( { kind: 'uniform', size: params.byteLength }, new Uint8Array( params.buffer ) );
+						if ( tail.at( - 1 )?.end !== commands.length ) tail.length = 0;
+						tail.push( { end: commands.length + 1, params, grid, spatial: current.spatial } );
+
+					}
+					commands.push( { program: current.id, grid, groups: bindings } );
 
 				},
 				end() {},
@@ -161,7 +205,7 @@ export async function recordOidn( device, textures, createNetwork, preview ) {
 				unmap() { data = new Uint8Array( mapped ); },
 				// Each dispatch must see its own immutable tile parameters.
 				write( bytes ) { data = bytes; id = undefined; },
-				dimensions() { return new Uint32Array( data.buffer, data.byteOffset, 2 ); },
+				dimensions() { return new Uint32Array( data.buffer, data.byteOffset, data.byteLength / 4 ); },
 				id() { return id ??= add( { kind, size }, data ); },
 				destroy() {},
 			};
@@ -181,7 +225,7 @@ export async function recordOidn( device, textures, createNetwork, preview ) {
 	};
 	// Both preparations have to retire before the owner can release its renderer.
 	const [ inputs, model ] = await Promise.allSettled( [
-		textures, createNetwork( recorder, ( code, blocks, lanes, matrixGroups ) => spatial.set( code, { blocks, lanes, matrixGroups } ) ),
+		textures, createNetwork( recorder, ( code, blocks, lanes, matrixGroups, tileScale ) => spatial.set( code, { blocks, lanes, matrixGroups, tileScale } ) ),
 	] );
 	if ( model.status === 'rejected' ) throw model.reason;
 	const network = model.value;
@@ -221,7 +265,7 @@ export async function recordOidn( device, textures, createNetwork, preview ) {
 		const result = await new Promise( ( resolve, reject ) => network.tileExecute( {
 			color: input( 0 ), albedo: input( 1 ), normal: input( 2 ), hdr: true,
 			denoiseAlpha: false, wholeImage: false, scheduling: 'event-loop',
-			done: resolve, error: reject,
+			progress: cropTile, done: resolve, error: reject,
 		} ) );
 		const output = add( { kind: 'storage', size: width * height * ( preview ? 8 : 16 ) } );
 		commands.push( { program: program( outputShader( small, preview ) ), groups: [ [ 0, result.data.id(), output ] ], grid: grid( width, height ) } );
