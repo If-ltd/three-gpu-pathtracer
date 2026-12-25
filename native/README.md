@@ -43,6 +43,12 @@ the preview. It adds slots from the pixel queue, keeping the first stage's
 sample limit and live paths. Reaching that limit directly skips the growth
 stage and proceeds to the regular adaptive classification.
 
+A graph can opt into `sparseLighting` for packed OIDN replies. Tags `OIZN`
+(preview) and `OIZH` (final) omit bitwise zero blocks across both RGBA16F
+planes. Each remaining run has a 16-byte header (little-endian byte offset,
+byte length, eight reserved bytes) and literal bytes. Fill gaps with zeros.
+Dense frames retain the original tags and layout.
+
 For an A/B test, start the worker with `MODA_METAL_OIDN_MATRIX=1`.
 A compatible Apple Metal device advertises FP32 8×8 cooperative matrices
 in byte zero of the 32-byte precompile reply after confirming 32-lane

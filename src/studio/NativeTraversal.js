@@ -55,7 +55,10 @@ export function packTraversalScene( data ) {
 
 			for ( let j = 0; j < 12; j += 4 ) {
 
-				point.fromArray( positions, i * 12 + j ).applyMatrix4( matrix ).toArray( output, offset + j );
+				point.fromArray( positions, i * 12 + j ).applyMatrix4( matrix );
+				output[ offset + j ] = point.x;
+				output[ offset + j + 1 ] = point.y;
+				output[ offset + j + 2 ] = point.z;
 
 			}
 
@@ -384,6 +387,33 @@ async function encode( plan, target, present, geometry, compact ) {
 
 }
 
+// The worker sends ascending literal byte ranges with 16-byte headers.
+// Uint8Array initializes the omitted all-zero blocks in both RGBA16F planes.
+function expandLighting( payload, bytes ) {
+
+	const data = new DataView( payload.buffer, payload.byteOffset, payload.length );
+	const output = new Uint8Array( bytes );
+	let previousEnd = 0;
+	for ( let i = 0; i < payload.length; ) {
+
+		if ( i + 16 > payload.length ) throw new Error( 'Incomplete lighting range' );
+		const offset = data.getUint32( i, true );
+		const length = data.getUint32( i + 4, true );
+		i += 16;
+		if ( offset < previousEnd || ! length || offset + length > bytes || i + length > payload.length ) {
+
+			throw new Error( 'Invalid lighting range' );
+
+		}
+		output.set( payload.subarray( i, i + length ), offset );
+		i += length;
+		previousEnd = offset + length;
+
+	}
+	return output;
+
+}
+
 export class NativeTraversal {
 
 	constructor( worker, scene ) {
@@ -406,7 +436,7 @@ export class NativeTraversal {
 		this.pixels = null;
 		this.filterMs = 0;
 		this.timing = { api: 'other', packetMs: 0, warmupWaitMs: 0, roundTripMs: 0, planMs: 0, stepMs: 0,
-			batches: 0, previewFilterMs: 0, finalFilterMs: 0, frameUploadMs: 0 };
+			batches: 0, previewFilterMs: 0, finalFilterMs: 0, frameUploadMs: 0, lightingBytes: 0, expandMs: 0 };
 		this.counts = { min: 0, max: 0, avg: 0 };
 
 	}
@@ -508,7 +538,12 @@ export class NativeTraversal {
 
 		}
 		const request = lightingAt ?? ( ! this.filter && present );
-		if ( plan ) plan.graph.timing = true;
+		if ( plan ) {
+
+			plan.graph.timing = true;
+			if ( this.growAfterPreview && this.filter && lightingAt ) plan.graph.sparseLighting = true;
+
+		}
 		// Continuations have no uploads. Submit them before returning control to
 		// the renderer so it can composite an independent preview concurrently.
 		const packet = plan ? await encode( plan, target, request, geometry, this.compactUploads ) :
@@ -521,7 +556,7 @@ export class NativeTraversal {
 		const response = await this.worker.render( packet );
 		timing.roundTripMs += performance.now() - submitted;
 		timing.batches ++;
-		const frame = response.subarray( 0, - 16 );
+		let frame = response.subarray( 0, - 16 );
 		const trailer = new DataView( response.buffer, response.byteOffset + frame.length, 16 );
 		if ( frame.length < 32 || trailer.getUint32( 0 ) !== 0x54494d45 ) throw new Error( 'Missing WaveFront TIME trailer' );
 		const api = trailer.getUint32( 4, true );
@@ -553,8 +588,9 @@ export class NativeTraversal {
 
 			const header = new DataView( frame.buffer, frame.byteOffset, frame.length );
 			const tag = header.getUint32( offset );
-			packed = tag === 0x4f494448; // OIDH: two final half-float planes
-			if ( ! packed && tag !== 0x4f49444e ) throw new Error( 'Missing native OIDN output' );
+			const sparse = tag === 0x4f495a48 || tag === 0x4f495a4e; // OIZH, OIZN
+			packed = tag === 0x4f494448 || tag === 0x4f495a48; // final half-float planes
+			if ( ! packed && ! sparse && tag !== 0x4f49444e ) throw new Error( 'Missing native OIDN output' );
 			const filterMs = header.getFloat32( offset + 4, true );
 			this.filterMs += filterMs;
 			if ( compact && ! packed ) timing.previewFilterMs += filterMs;
@@ -565,6 +601,16 @@ export class NativeTraversal {
 
 			}
 			offset += 16;
+			if ( compact || packed ) timing.lightingBytes += frame.length - offset;
+			if ( sparse ) {
+
+				if ( ! tracer.captureDiffuse || ! ( compact || packed ) ) throw new Error( 'Unexpected sparse lighting' );
+				const start = performance.now();
+				frame = expandLighting( frame.subarray( offset ), bytes );
+				offset = 0;
+				timing.expandMs += performance.now() - start;
+
+			}
 
 		}
 		if ( packed ) {

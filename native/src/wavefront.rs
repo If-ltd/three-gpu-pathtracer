@@ -18,6 +18,8 @@ const METAL_LIGHTING_STEPS: usize = 2 * STEPS;
 
 #[derive(Deserialize)]
 struct Graph {
+    #[serde(default, rename = "sparseLighting")]
+    sparse_lighting: bool,
     #[serde(rename = "uploadBytes")]
     upload_bytes: Option<usize>,
     #[serde(default)]
@@ -630,7 +632,41 @@ impl LightingPreview {
     }
 }
 
+// Skip only bitwise zero blocks. In particular signed zero, NaNs and the
+// boundary between the two lighting planes do not receive special treatment.
+fn sparse_lighting(data: &[u8]) -> Option<Vec<u8>> {
+    const BLOCK: usize = 256;
+    let mut runs = Vec::new();
+    let mut start = None;
+    let mut size = 0;
+    for (i, bytes) in data.chunks(BLOCK).enumerate() {
+        if bytes != &[0; BLOCK][..bytes.len()] {
+            start.get_or_insert(i * BLOCK);
+        } else if let Some(begin) = start.take() {
+            runs.push(begin..i * BLOCK);
+            size += 16 + i * BLOCK - begin;
+        }
+    }
+    if let Some(begin) = start {
+        runs.push(begin..data.len());
+        size += 16 + data.len() - begin;
+    }
+    // Only allocate and copy when the bridge can save at least a quarter.
+    if size > data.len() * 3 / 4 {
+        return None;
+    }
+    let mut result = Vec::with_capacity(size);
+    for run in runs {
+        result.extend_from_slice(&(run.start as u32).to_le_bytes());
+        result.extend_from_slice(&(run.len() as u32).to_le_bytes());
+        result.extend_from_slice(&[0; 8]);
+        result.extend_from_slice(&data[run]);
+    }
+    Some(result)
+}
+
 struct Plan {
+    sparse_lighting: bool,
     timing: bool,
     filter: Option<oidn::Filter>,
     programs: Vec<Program>,
@@ -833,6 +869,7 @@ impl Plan {
             frame,
             adaptive: graph.adaptive,
             timing: graph.timing,
+            sparse_lighting: graph.sparse_lighting,
         })
     }
     fn step(
@@ -1021,8 +1058,14 @@ impl Plan {
                 compact || (count >= target && (self.planes.len() == 1 || target == f.samples))
             });
             let extra = 16 * (u32::from(filtered) + u32::from(self.timing));
-            output.write_all(&(STATS as u32 + bytes + extra).to_le_bytes())?;
-            output.write_all(&stats)?;
+            let write_header = |output: &mut dyn Write, length: u32| -> std::io::Result<()> {
+                output.write_all(&(STATS as u32 + length + extra).to_le_bytes())?;
+                output.write_all(&stats)
+            };
+            if !send {
+                write_header(output, 0)?;
+            }
+            let mut wire_bytes = bytes;
             let filter_start = Instant::now();
             let mut filter_submit_ms = 0.0;
             let mut filter_mapped_ms = 0.0;
@@ -1087,17 +1130,30 @@ impl Plan {
                 }
                 {
                     let mapped = frame.slice(..).get_mapped_range()?;
+                    let filter_ms = filter_start.elapsed().as_secs_f32() * 1000.0;
+                    let sparse = if self.sparse_lighting && filtered && (compact || half) {
+                        sparse_lighting(&mapped[..bytes as usize])
+                    } else {
+                        None
+                    };
+                    if let Some(payload) = &sparse {
+                        wire_bytes = payload.len() as u32;
+                    }
+                    write_header(output, wire_bytes)?;
                     if filtered {
-                        output.write_all(if half { b"OIDH" } else { b"OIDN" })?;
-                        output.write_all(
-                            &(filter_start.elapsed().as_secs_f32() * 1000.0).to_le_bytes(),
-                        )?;
+                        output.write_all(match (half, sparse.is_some()) {
+                            (true, true) => b"OIZH",
+                            (false, true) => b"OIZN",
+                            (true, false) => b"OIDH",
+                            (false, false) => b"OIDN",
+                        })?;
+                        output.write_all(&filter_ms.to_le_bytes())?;
                         output.write_all(&size.width.to_le_bytes())?;
                         output.write_all(&size.height.to_le_bytes())?;
                     }
                     let write_start = profile.as_ref().map(|_| Instant::now());
                     if compact || filtered {
-                        output.write_all(&mapped[..bytes as usize])?;
+                        output.write_all(sparse.as_deref().unwrap_or(&mapped[..bytes as usize]))?;
                     } else if pitch == row {
                         output.write_all(&mapped)?
                     } else {
@@ -1130,7 +1186,7 @@ impl Plan {
                 p.log(serde_json::json!({
                     "size": [size.width, size.height], "compute_ms": compute_ms,
                     "wall_ms": started.elapsed().as_secs_f64() * 1e3,
-                    "bytes": bytes, "target": target, "min": count, "stage": stage.limit,
+                    "bytes": bytes, "wire_bytes": wire_bytes, "target": target, "min": count, "stage": stage.limit,
                     "active": self.active, "capacity": stage.capacity,
                     "frame_submit_ms": filter_submit_ms, "frame_write_ms": write_ms,
                     "frame_wait_map_ms": filter_mapped_ms - filter_submit_ms,
@@ -1404,4 +1460,22 @@ mod upload_tests {
         assert!(unpack_uploads(&[0, 0, 0, 0, 65, 0, 0, 0, 0, 0, 0, 0], 256).is_err());
         assert!(unpack_uploads(&[0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4], 256).is_err());
     }
+}
+
+#[test]
+fn sparse_lighting_preserves_partial_blocks_and_dense_frames() {
+    let mut data = vec![0; 4 * 256 + 16];
+    assert_eq!(sparse_lighting(&data), Some(vec![]));
+    data[257] = 128;
+    data[1028] = 255;
+    let encoded = sparse_lighting(&data).unwrap();
+    assert_eq!(encoded.len(), 16 + 256 + 16 + 16);
+    assert_eq!((word(&encoded, 0), word(&encoded, 1)), (256, 256));
+    assert_eq!(&encoded[16..272], &data[256..512]);
+    assert_eq!(
+        (word(&encoded[272..], 0), word(&encoded[272..], 1)),
+        (1024, 16)
+    );
+    assert_eq!(&encoded[288..], &data[1024..]);
+    assert!(sparse_lighting(&[1; 1024]).is_none());
 }
