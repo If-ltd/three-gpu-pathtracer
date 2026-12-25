@@ -189,7 +189,11 @@ impl Gpu {
             mesh,
             tlas,
         });
-        self.last_geometry = Some(result.clone());
+        // A one-triangle Apple session probe must not evict a full cached AS.
+        const TRIANGLE_BYTES: usize = 3 * 16;
+        if result.vertices.len() > TRIANGLE_BYTES {
+            self.last_geometry = Some(result.clone());
+        }
         Some(result)
     }
 

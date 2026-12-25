@@ -1,6 +1,12 @@
 import { Camera, Scene, Texture, ExternalTexture } from 'three';
 import { WebGPURenderer } from 'three/webgpu';
 
+interface TraversalWorker {
+	backend: 'bvh' | 'ray-query';
+	render( packet: Uint8Array ): Promise<Uint8Array>;
+	close(): void;
+}
+
 // three.js type augmentation
 
 declare module 'three' {
@@ -213,11 +219,7 @@ export class WebGPUPathTracer {
 
 	reset(): void;
 	prepareAsync(): Promise<void>;
-	connectTraversal( host: { open( scene: Uint8Array ): Promise<{
-		backend: 'bvh' | 'ray-query';
-		render( packet: Uint8Array ): Promise<Uint8Array>;
-		close(): void;
-	} | null> } ): Promise<'bvh' | 'ray-query' | null>;
+	connectTraversal( host: { open( scene: Uint8Array ): Promise<TraversalWorker | null> }, reservation?: TraversalWorker | null ): Promise<'bvh' | 'ray-query' | null>;
 	readonly camera: Camera;
 	readonly nativeTiming?: {
 		api: 'metal' | 'vulkan' | 'other';

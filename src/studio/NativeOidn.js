@@ -89,7 +89,7 @@ function shareScratch( resources, commands, uploads, early, final ) {
 
 }
 
-export async function recordOidn( device, textures, createNetwork, preview ) {
+export async function recordOidn( device, textures, createNetwork, preview, precompile ) {
 
 	const resources = [], programs = [], commands = [], uploads = [];
 	const add = ( descriptor, data ) => {
@@ -225,7 +225,15 @@ export async function recordOidn( device, textures, createNetwork, preview ) {
 	};
 	// Both preparations have to retire before the owner can release its renderer.
 	const [ inputs, model ] = await Promise.allSettled( [
-		textures, createNetwork( recorder, ( code, blocks, lanes, matrixGroups, tileScale, tileRows = 1 ) => spatial.set( code, { blocks, lanes, matrixGroups, tileScale, tileRows } ) ),
+		textures, createNetwork( recorder, ( code, blocks, lanes, matrixGroups, tileScale, tileRows = 1 ) => spatial.set( code, { blocks, lanes, matrixGroups, tileScale, tileRows } ) ).then( network => {
+
+			// The convolution sources are complete before tile recording and
+			// before the auxiliary pass finishes. The worker orders the warm-up
+			// behind WaveFront and before the first graph on this session.
+			if ( programs.length ) precompile?.( programs.slice() );
+			return network;
+
+		} ),
 	] );
 	if ( model.status === 'rejected' ) throw model.reason;
 	const network = model.value;

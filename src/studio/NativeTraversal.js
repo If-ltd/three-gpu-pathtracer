@@ -3,7 +3,7 @@ import { Matrix4, Vector3 } from 'three/webgpu';
 
 // Read the same instance/cluster ranges as the Studio TLAS. In particular two
 // coincident, oppositely printed surfaces are distinct object/triangle pairs.
-export function packTraversalScene( data ) {
+export function packTraversalScene( data, validateOnly = false ) {
 
 	const { nodes, transforms, traceTriangles } = data.storage;
 	const tree = nodes.proxyNode.value.array;
@@ -36,6 +36,7 @@ export function packTraversalScene( data ) {
 	}
 	walk( 0, null );
 	if ( count === 0 || count > 2000000 ) return null;
+	if ( validateOnly ) return true;
 	const packet = new Uint32Array( 1 + 12 * count );
 	packet[ 0 ] = count;
 	const output = new Float32Array( packet.buffer );
@@ -504,7 +505,8 @@ export class NativeTraversal {
 
 				return createNetwork( recorder, register, this.metalMatrix );
 
-			}, preview );
+			}, preview, device.adapterInfo?.vendor === 'apple'
+				? sources => { if ( ! this.metalMatrix ) this.precompile( sources ); } : undefined );
 			textures = await textures;
 
 		}

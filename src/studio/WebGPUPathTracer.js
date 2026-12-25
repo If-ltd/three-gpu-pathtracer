@@ -987,9 +987,20 @@ export class WebGPUPathTracer {
 	}
 
 	/** Bind a persistent intersection worker to this Studio scene. */
-	async connectTraversal( host ) {
+	async connectTraversal( host, reservation ) {
 
 		if ( ! this._pathTracer.sparseAccumulation ) return null;
+		if ( reservation !== undefined ) {
+
+			if ( ! reservation || ! packTraversalScene( this._bvhData, true ) ) return null;
+			const traversal = new NativeTraversal( reservation, this._bvhData );
+			// Software traversal binds the original BVH from the graph. Ray
+			// Query must replace the probe with the full scene before dispatch.
+			traversal.updateGeometry( this._bvhData );
+			this._pathTracer.nativeTraversal = traversal;
+			return reservation.backend;
+
+		}
 		const scene = packTraversalScene( this._bvhData );
 		if ( ! scene ) return null;
 		const worker = await host.open( scene );
