@@ -1191,7 +1191,9 @@ export class WebGPUPathTracer {
 
 		// check if we should be in low res mode and calculate the target size
 		let { width, height } = size;
-		const lowResMode = ! pathTracer.nativeTraversal && ( this._resetTime < renderDelay || ( firstFrame && dynamicLowRes && minSamples !== 0 ) );
+		// A motion pass has already selected its grid. setSize above can reset
+		// the clock to -1, even with a zero delay, on the first resized frame.
+		const lowResMode = ! pathTracer.motionPass && ! pathTracer.nativeTraversal && ( this._resetTime < renderDelay || ( firstFrame && dynamicLowRes && minSamples !== 0 ) );
 		if ( lowResMode ) {
 
 			width = Math.ceil( lowResScale * width );
