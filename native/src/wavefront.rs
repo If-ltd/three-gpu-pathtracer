@@ -1132,8 +1132,25 @@ pub fn run(
         desc.required_features |= wavefront_profile::features(&adapter);
     }
     desc.required_limits = adapter.limits();
+    let info = adapter.get_info();
+    let matrix_features = wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX
+        | wgpu::Features::COMPUTE_PIPELINE_SUBGROUP_SIZE;
+    let matrix = info.backend == wgpu::Backend::Metal
+        && info.name.starts_with("Apple ")
+        && adapter.features().contains(matrix_features)
+        && adapter.cooperative_matrix_properties().iter().any(|p| {
+            (p.m_size, p.n_size, p.k_size) == (8, 8, 8)
+                && p.ab_type == wgpu::CooperativeScalarType::F32
+                && p.cr_type == wgpu::CooperativeScalarType::F32
+                && !p.saturating_accumulation
+        });
+    if matrix {
+        desc.required_features |= matrix_features;
+    }
     if rt {
         desc.required_features |= wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+    }
+    if rt || matrix {
         // SAFETY: selected only on adapters supporting this opt-in feature.
         desc.experimental_features = unsafe { wgpu::ExperimentalFeatures::enabled() };
     }
@@ -1219,9 +1236,18 @@ pub fn run(
                 if sources.is_empty() || sources.len() > 64 {
                     return Err("Invalid shader count".into());
                 }
-                gpu.programs(sources)?;
+                let programs = gpu.programs(sources)?;
                 output.write_all(&(STATS as u32).to_le_bytes())?;
-                output.write_all(&[0; STATS as usize])?;
+                // Warm-up has no counters. Advertise native Metal support only
+                // after creating this device. Older workers return all zeros.
+                let mut reply = [0; STATS as usize];
+                reply[0] = u8::from(
+                    matrix
+                        && programs
+                            .iter()
+                            .all(|p| p.pipeline.get_subgroup_size() == Some(32)),
+                );
+                output.write_all(&reply)?;
                 output.flush()?;
                 continue;
             }

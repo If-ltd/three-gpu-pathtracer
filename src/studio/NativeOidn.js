@@ -122,9 +122,11 @@ export async function recordOidn( device, textures, createNetwork, preview ) {
 					if ( current.spatial ) {
 
 						const [ width, height ] = groups[ 0 ].at( - 1 ).dimensions();
-						x = Math.ceil( Math.ceil( width / 4 ) * current.spatial.blocks / current.spatial.lanes );
+						// One Metal SIMD group covers 16 pixels and 32 channels.
+						const { blocks, lanes, matrixGroups } = current.spatial;
+						x = matrixGroups ? Math.ceil( width / 16 ) : Math.ceil( Math.ceil( width / 4 ) * blocks / lanes );
 						y = height;
-						z = 1;
+						z = matrixGroups ?? 1;
 
 					}
 					commands.push( { program: current.id, grid: [ x, y, z ],
@@ -179,7 +181,7 @@ export async function recordOidn( device, textures, createNetwork, preview ) {
 	};
 	// Both preparations have to retire before the owner can release its renderer.
 	const [ inputs, model ] = await Promise.allSettled( [
-		textures, createNetwork( recorder, ( code, blocks, lanes ) => spatial.set( code, { blocks, lanes } ) ),
+		textures, createNetwork( recorder, ( code, blocks, lanes, matrixGroups ) => spatial.set( code, { blocks, lanes, matrixGroups } ) ),
 	] );
 	if ( model.status === 'rejected' ) throw model.reason;
 	const network = model.value;

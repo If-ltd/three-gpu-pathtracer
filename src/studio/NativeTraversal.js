@@ -332,6 +332,7 @@ export class NativeTraversal {
 		this.worker = worker;
 		this.scene = scene;
 		this.programs = [];
+		this.metalMatrix = false;
 		this.geometryDirty = false;
 		this.cache = new Map();
 		this.reset();
@@ -358,6 +359,18 @@ export class NativeTraversal {
 
 	}
 
+	async finishWarmup() {
+
+		const start = performance.now();
+		const [ result ] = await this.warmup;
+		this.warmup = null;
+		this.timing.warmupWaitMs += performance.now() - start;
+		if ( result.status === 'rejected' ) throw result.reason;
+		if ( result.value.length !== 32 ) throw new Error( 'Invalid Metal warm-up response' );
+		this.metalMatrix = result.value[ 0 ] === 1;
+
+	}
+
 	updateGeometry( scene ) {
 
 		this.scene = scene;
@@ -368,13 +381,20 @@ export class NativeTraversal {
 
 	async prepareOidn( device, textures, createNetwork, preview, samples ) {
 
+		this.reset();
 		// The first network can prepare its weights during MRT compilation.
 		// A resident network only needs new guides unless the image layout changed.
 		if ( this.network ) textures = await textures;
 		if ( ! this.network || textures[ 0 ].width !== this.filterWidth ||
 			textures[ 0 ].height !== this.filterHeight || this.network.graph.packed !== preview ) {
 
-			this.network = await recordOidn( device, textures, createNetwork, preview );
+			this.network = await recordOidn( device, textures, async ( recorder, register ) => {
+
+				if ( this.warmup ) await this.finishWarmup();
+
+				return createNetwork( recorder, register, this.metalMatrix );
+
+			}, preview );
 			textures = await textures;
 
 		}
@@ -389,7 +409,6 @@ export class NativeTraversal {
 				descriptor, data: textureUpload( device, textures[ i ] ),
 			} ) ),
 		};
-		this.reset();
 
 	}
 
@@ -432,15 +451,8 @@ export class NativeTraversal {
 			new Uint8Array( new Uint32Array( [ 0, 0, target, Number( request ) ] ).buffer );
 		const encoded = performance.now();
 		timing.packetMs += encoded - started;
-		if ( this.warmup ) {
+		if ( this.warmup ) await this.finishWarmup();
 
-			const [ result ] = await this.warmup;
-			this.warmup = null;
-			timing.warmupWaitMs += performance.now() - encoded;
-			if ( result.status === 'rejected' ) throw result.reason;
-			if ( result.value.length !== 32 ) throw new Error( 'Invalid Metal warm-up response' );
-
-		}
 		const submitted = performance.now();
 		const response = await this.worker.render( packet );
 		timing.roundTripMs += performance.now() - submitted;
