@@ -656,17 +656,7 @@ export class NativeTraversal {
 				base: pixels.subarray( 0, bytes / 4 ), irradiance: pixels.subarray( bytes / 4 ),
 				packed: { base: half.subarray( 0, bytes / 4 ), irradiance: half.subarray( bytes / 4 ) },
 			};
-			if ( motionLighting ) {
-
-			// Consume the resident renderer's linear output directly. Avoid a
-			// WebGPU upload followed by a second readback for the compositor.
-			const floats = new Float32Array( frame.buffer, frame.byteOffset + offset, 2 * bytes / 4 );
-			const half = new Uint16Array( new Float16Array( floats ).buffer );
-			timing.lightingBytes += 2 * bytes;
-			return { base: half.subarray( 0, bytes / 4 ), irradiance: half.subarray( bytes / 4 ) };
-
-		}
-		for ( const [ i, plane ] of planes.entries() ) {
+			for ( const [ i, plane ] of planes.entries() ) {
 
 				backend.device.queue.writeTexture( { texture: backend.get( plane ).texture }, pixels,
 					{ offset: i * bytes, bytesPerRow: width * 16 }, [ width, height ] );
@@ -684,6 +674,16 @@ export class NativeTraversal {
 
 		}
 		if ( frame.length !== offset + planes.length * bytes ) throw new Error( 'Invalid WaveFront frame' );
+		if ( motionLighting ) {
+
+			// Consume the resident renderer's linear output directly. Avoid a
+			// WebGPU upload followed by a second readback for the compositor.
+			const floats = new Float32Array( frame.buffer, frame.byteOffset + offset, 2 * bytes / 4 );
+			const half = new Uint16Array( new Float16Array( floats ).buffer );
+			timing.lightingBytes += 2 * bytes;
+			return { base: half.subarray( 0, bytes / 4 ), irradiance: half.subarray( bytes / 4 ) };
+
+		}
 		for ( const [ i, plane ] of planes.entries() ) {
 
 			backend.device.queue.writeTexture( { texture: backend.get( plane ).texture }, frame,
