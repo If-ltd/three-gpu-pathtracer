@@ -1,8 +1,8 @@
-import { pipelineWgslTagFn } from 'three-mesh-bvh/webgpu';
+import { pipelineWgslTagFn } from 'three-mesh-bvh/studio';
 import { IndirectStorageBufferAttribute } from 'three/webgpu';
 import { ComputeKernel } from './ComputeKernel.js';
 import { storage, globalId } from 'three/tsl';
-import { wgslTagFn } from 'three-mesh-bvh/webgpu';
+import { wgslTagFn } from 'three-mesh-bvh/studio';
 
 export class ZeroOutBufferKernel extends ComputeKernel {
 

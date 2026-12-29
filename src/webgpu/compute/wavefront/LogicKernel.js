@@ -1,20 +1,22 @@
 import { StorageBufferAttribute } from 'three/webgpu';
 import { ComputeKernel } from '../ComputeKernel.js';
 import { createAuxTarget, createOutputTarget, createSampleCountTarget } from '../targets.js';
-import { blendAuxFn, AUX_LAYERS } from '../../nodes/aux.wgsl.js';
+import { blendAuxFn, AUX_LAYERS } from '../../nodes/auxiliary.wgsl.js';
 import { uniform, storage, textureStore, globalId } from 'three/tsl';
 import { proxy, proxyFn, wgslTagFn } from 'three-mesh-bvh/webgpu';
 import { misHeuristicFn, weightedAlphaBlendFn } from '../../nodes/sampling.wgsl.js';
 import { clampPathContributionFunc, isTerminatingScatterFunc } from '../../nodes/utils.wgsl.js';
 import { TRANSMISSIVE_BACKGROUND_ENVIRONMENT, TRANSMISSIVE_BACKGROUND_OVERLAY, TRANSMISSIVE_BACKGROUND_TRANSPARENT } from '../../constants.js';
 import {
-	rngInit, rand2, rand3,
+	rngInit, rand2, rand4,
 	RNG_INDEX_BACKGROUND_SAMPLE,
 	RNG_INDEX_DIRECT_LIGHT_SAMPLE,
 } from '../../nodes/random.wgsl.js';
-import { ENVIRONMENT_LIGHT_TYPE, LIGHT_FAR_DISTANCE, isMISWeightLightFn } from '../../nodes/lights.wgsl.js';
-import { lightRecordStruct, scatterRecordStruct } from '../../nodes/structs.wgsl.js';
-import { rayDataStruct, intersectionResultStruct, shadowTraceResultStruct } from './structs.js';
+import { LIGHT_FAR_DISTANCE } from '../../nodes/lights.wgsl.js';
+import { scatterRecordStruct } from '../../nodes/structs.wgsl.js';
+import { rayDataStruct, intersectionResultStruct, shadowTraceResultStruct, NO_PIXEL } from './structs.js';
+import { getMediumSegmentWeightFn } from '../../nodes/medium.wgsl.js';
+import { ifFeature } from '../../nodes/features.js';
 import { SAMPLE_COUNT_MASK, SAMPLE_DISPATCHED_FLAG } from '../../constants.js';
 
 // Path logic over the persistent slot pool: resolves the previous frame's shadow and bounce trace
@@ -25,13 +27,13 @@ export class LogicKernel extends ComputeKernel {
 	constructor( ) {
 
 		const params = {
+			// TODO: provide these through the context, as bvhData, random and shadingModel are
 			envInfo: { value: null },
 			backgroundInfo: { value: null },
 			lightsInfo: { value: null },
 
 			// targets
-			prevOutputTarget: textureStore( createOutputTarget() ).toReadOnly(),
-			outputTarget: textureStore( createOutputTarget() ).toWriteOnly(),
+			outputTarget: textureStore( createOutputTarget() ).toReadWrite(),
 			sampleCountTarget: textureStore( createSampleCountTarget() ).toReadWrite(),
 
 			// the per pixel first hit albedo and normal, as running means like the color
@@ -42,10 +44,9 @@ export class LogicKernel extends ComputeKernel {
 			misEnabled: uniform( 1, 'uint' ),
 			rayCount: uniform( 0, 'uint' ),
 			maxBounces: uniform( 5, 'uint' ),
-			clampDirect: uniform( 0 ),
-			clampIndirect: uniform( 10 ),
 			transmissiveBackground: uniform( TRANSMISSIVE_BACKGROUND_OVERLAY ),
 			accumulateAux: uniform( 0, 'uint' ),
+			lowResMode: uniform( 0, 'uint' ),
 
 			rayDataStorage: storage( new StorageBufferAttribute( 1, 1 ), rayDataStruct ),
 			rayIntersectionsStorage: storage( new StorageBufferAttribute( 1, 1 ), intersectionResultStruct ),
@@ -55,22 +56,18 @@ export class LogicKernel extends ComputeKernel {
 		};
 
 		// environment + background resources pulled off their providers (embedded functions)
-		const envTotalSumNode = proxy( 'envInfo.value.totalSumNode', params );
+		const getEnvTotalSum = proxy( 'envInfo.value.getTotalSum', params );
 		const envIntensityNode = proxy( 'envInfo.value.intensityNode', params );
 		const sampleEnvColor = proxy( 'envInfo.value.sampleColor', params );
-		const sampleEnvDir = proxy( 'envInfo.value.sampleDir', params );
 		const getEnvDirPdf = proxy( 'envInfo.value.getDirPdf', params );
-		const getEnvWeight = proxy( 'envInfo.value.getWeight', params );
 		const sampleBackground = proxy( 'backgroundInfo.value.sampleColor', params );
 
 		// analytic scene lights pulled off the lightsInfo provider (LightsInfoNode)
-		const lightsCountNode = proxy( 'lightsInfo.value.countNode', params );
-		const randomLightSampleFn = proxyFn( 'lightsInfo.value.randomLightSample', params );
-		const intersectLightAtIndexFn = proxyFn( 'lightsInfo.value.intersectLightAtIndex', params );
-		const getLightWeightFn = proxyFn( 'lightsInfo.value.getLightWeight', params );
-		const getLightsWeightFn = proxyFn( 'lightsInfo.value.getLightsWeight', params );
-		const selectLightFn = proxyFn( 'lightsInfo.value.selectLight', params );
-		const isLightVisibleToCameraFn = proxyFn( 'lightsInfo.value.isLightVisibleToCamera', params );
+		const getDirectLightFn = proxyFn( 'lightsInfo.value.getDirectLight', params );
+		const getLightHitsFn = proxyFn( 'lightsInfo.value.getLightHits', params );
+		const getEnvironmentPdfFn = proxyFn( 'lightsInfo.value.getEnvironmentPdf', params );
+		const getEmissiveHitWeightFn = proxyFn( 'lightsInfo.value.getEmissiveHitWeight', params );
+		const sampleLightFn = proxyFn( 'lightsInfo.value.sampleLight', params );
 
 		const fn = wgslTagFn/* wgsl */`
 
@@ -80,10 +77,9 @@ export class LogicKernel extends ComputeKernel {
 				misEnabled: u32,
 				rayCount: u32,
 				maxBounces: u32,
-				clampDirect: f32,
-				clampIndirect: f32,
 				transmissiveBackground: u32,
 				accumulateAux: u32,
+				lowResMode: u32,
 
 				globalId: vec3u
 			) -> void {
@@ -110,25 +106,14 @@ export class LogicKernel extends ComputeKernel {
 				}
 
 				let indexUV = vec2u( input.pixelIndex >> 16, input.pixelIndex & 0xFFFF );
-				${ rngInit }( globalSeed, indexUV, input.sampleIndex, input.currentBounce + input.alphaDepth + input.subsurfaceBounces );
-
-				// one-sample NEE chooses between the analytic lights and the environment, matched with
-				// the megakernel
-				let envActive = ${ envTotalSumNode } > 0.0 && ${ envIntensityNode } > 0.0;
-				let lightsCount = ${ lightsCountNode };
-				var envWeight = 0.0;
-				if ( envActive ) {
-
-					envWeight = ${ getEnvWeight }();
-
-				}
+				${ rngInit }( globalSeed, indexUV, input.sampleIndex, input.hit.bounce + input.alphaDepth + input.subsurfaceBounces );
 
 				var resultColor = input.resultColor;
 				var throughputColor = input.throughputColor;
 
 				// added last, since a camera ray miss overwrites the pixel with the background
-				var lightHits = vec3f( 0.0 );
-				var cameraHitLight = false;
+				var lightHitColor = vec3f( 0.0 );
+				var cameraHitLight = input.cameraHitLight != 0u;
 
 				// resolve the previous surface's NEE shadow ray (pre-scatter throughput). The index
 				// is negative when no shadow ray was enqueued last frame
@@ -138,14 +123,11 @@ export class LogicKernel extends ComputeKernel {
 					let occluded = shadowHit.objectIndex >= 0;
 					if ( ! occluded ) {
 
-						// env + area lights are also found by bsdf rays, so MIS-weight them. Punctual lights, and lights
-						// past the bounce limit, take full weight. Bsdf rays stopped by faces the shadow ray skipped can't
-						// find the light, so their share of the weight moves to the light sample
-						let isMISWeighted = ${ isMISWeightLightFn }( input.lightType ) && input.currentBounce < maxBounces;
-						let misWeight = select( 1.0, mix( ${ misHeuristicFn }( input.lightPdf, input.lightBsdfPdf ), 1.0, shadowHit.skippedOcclusion ), isMISWeighted );
-						let directLight = throughputColor * input.lightEmission * input.lightBsdf * misWeight * ( 1.0 - shadowHit.occlusion ) / input.lightPdf;
-						let contribution = ${ clampPathContributionFunc }( directLight, input.currentBounce, clampDirect, clampIndirect );
-						resultColor += vec4f( contribution, 0.0 );
+						let directLight = ${ getDirectLightFn }(
+							input.lightPdf, input.lightEmission, input.lightType, input.lightEvalColor, input.lightEvalPdf,
+							shadowHit.transmittance, shadowHit.skippedOcclusion, throughputColor, input.hit.bounce, maxBounces,
+						);
+						resultColor += vec4f( directLight, 0.0 );
 
 					}
 
@@ -153,7 +135,7 @@ export class LogicKernel extends ComputeKernel {
 
 				// emission gathered at the previous surface (pre-scatter throughput). Found light clamps
 				// at the depth of the segment that found it, as in Cycles, so one less than the current
-				let emission = ${ clampPathContributionFunc }( throughputColor * input.emission, max( input.currentBounce, 1u ) - 1u, clampDirect, clampIndirect );
+				let emission = ${ clampPathContributionFunc }( throughputColor * input.emission, max( input.hit.bounce, 1u ) - 1u );
 				resultColor += vec4f( emission, 0.0 );
 
 				// reconstruct the scatter record staged by MaterialKernel
@@ -163,7 +145,7 @@ export class LogicKernel extends ComputeKernel {
 
 				// the bounce limit, russian roulette, and terminating scatter checks all ran in
 				// MaterialKernel, which stages a zeroed pdf and skips the bounce trace when they fire
-				var isTerminated = all( throughputColor == vec3f( 0.0 ) ) || input.currentBounce >= maxBounces || ${ isTerminatingScatterFunc }( scatterRec );
+				var isTerminated = all( throughputColor == vec3f( 0.0 ) ) || input.hit.bounce >= maxBounces || ${ isTerminatingScatterFunc }( scatterRec );
 
 				// apply the scatter across the traced segment, including the weight of a medium walk
 				if ( ! isTerminated ) {
@@ -176,7 +158,7 @@ export class LogicKernel extends ComputeKernel {
 				if ( isWalking ) {
 
 					// the walk hasn't reached a surface yet, so there's no hit to stage. Clear what was
-					// resolved and let MediumKernel accumulate the walk's weight
+					// resolved and let SubsurfaceKernel accumulate the walk's weight
 					rayDataStorage[ index ].emission = vec3f( 0.0 );
 					rayDataStorage[ index ].lightPdf = 0.0;
 					rayDataStorage[ index ].shadowRayIntersectionIndex = - 1;
@@ -186,85 +168,74 @@ export class LogicKernel extends ComputeKernel {
 				} else if ( ! isTerminated ) {
 
 					let hitResult = ${ params.rayIntersectionsStorage }[ u32( input.rayIntersectionIndex ) ];
-					let didHit = hitResult.objectIndex >= 0;
-					let surfaceDist = select( ${ LIGHT_FAR_DISTANCE }, hitResult.dist, didHit );
+					let didHitSurface = hitResult.objectIndex >= 0;
+					let surfaceDist = select( ${ LIGHT_FAR_DISTANCE }, hitResult.dist, didHitSurface );
 
-					// NEE's total weight at the vertex this segment left, for MIS. Camera segments have none,
-					// and neither do scatter events in a medium
-					let isMISWeighted = misEnabled != 0u && input.currentBounce > 0u && input.mediumScattered == 0u;
-					var lightTotalWeight = 0.0;
-					if ( isMISWeighted ) {
+					// the segment's medium weight. In fog it scatters at its sampled distance unless a surface is nearer, a
+					// vertex staged like a surface hit
+					throughputColor *= ${ getMediumSegmentWeightFn }( input.medium, throughputColor, input.scatterDist, surfaceDist );
+					var segmentDist = surfaceDist;
+					var didHit = didHitSurface;
+					${ ifFeature( 'FOG' )/* wgsl */`
+						let isFogScatter = input.scatterDist > 0.0 && input.scatterDist < surfaceDist;
+						segmentDist = select( surfaceDist, input.scatterDist, isFogScatter );
+						didHit = didHitSurface || isFogScatter;
+					` }
 
-						lightTotalWeight = ${ getLightsWeightFn }( input.origin ) + envWeight;
+					// MIS weights against the light sampling at the vertex this segment left. Camera segments have none,
+					// and neither do scatter events in a subsurface walk
+					let isMISWeighted = misEnabled != 0u && input.hit.bounce > 0u && input.mediumScattered == 0u;
 
-					}
-
-					// forward hits on area lights along the traced segment, which starts "rayStart" along the ray.
-					// Camera rays only see visibleToCameraRays lights, at full weight
-					for ( var li = 0u; li < lightsCount; li ++ ) {
-
-						if ( input.currentBounce == 0u && ! ${ isLightVisibleToCameraFn }( li ) ) {
-
-							continue;
-
-						}
-
-						var lightRec: ${ lightRecordStruct };
-						if ( ${ intersectLightAtIndexFn }( input.origin, input.direction, li, &lightRec ) && lightRec.dist > input.rayStart && lightRec.dist < input.rayStart + surfaceDist ) {
-
-							var misWeight = 1.0;
-							if ( isMISWeighted ) {
-
-								let selectionPdf = ${ getLightWeightFn }( li, input.origin ) / lightTotalWeight;
-								misWeight = ${ misHeuristicFn }( input.scatterPdf, lightRec.pdf * selectionPdf );
-
-							}
-
-							lightHits += ${ clampPathContributionFunc }( lightRec.emission * throughputColor * misWeight, input.currentBounce, clampDirect, clampIndirect );
-							cameraHitLight = cameraHitLight || input.currentBounce == 0u;
-
-						}
-
-					}
+					// forward hits on area lights along the traced segment, which starts "rayStart" along the ray
+					let segmentLightHits = ${ getLightHitsFn }( input.origin, input.direction, input.rayStart, input.rayStart + segmentDist, throughputColor, input.misPdf, isMISWeighted, input.hit.bounce );
+					lightHitColor += segmentLightHits.rgb;
+					cameraHitLight = cameraHitLight || ( input.hit.bounce == 0u && segmentLightHits.a > 0.0 );
 
 					if ( didHit ) {
 
 						// stage the hit for MaterialKernel
-						rayDataStorage[ index ].barycoord = hitResult.barycoord;
-						rayDataStorage[ index ].normal = hitResult.normal;
-						rayDataStorage[ index ].side = hitResult.side;
-						rayDataStorage[ index ].indices = hitResult.indices;
-						rayDataStorage[ index ].objectIndex = hitResult.objectIndex;
-						rayDataStorage[ index ].dist = hitResult.dist;
+						rayDataStorage[ index ].hit.barycoord = hitResult.barycoord;
+						rayDataStorage[ index ].hit.normal = hitResult.normal;
+						rayDataStorage[ index ].hit.side = hitResult.side;
+						rayDataStorage[ index ].hit.indices = hitResult.indices.xyz;
+						rayDataStorage[ index ].hit.dist = hitResult.dist;
+						${ ifFeature( 'FOG' )/* wgsl */`
+							rayDataStorage[ index ].fogScatter = select( 0u, 1u, isFogScatter );
+						` }
+
+						// a fog scatter has no object, and is staged at "origin". Any non-negative index keeps the slot from
+						// being respawned, and MaterialKernel handles the scatter before reading the object
+						var position = hitResult.position;
+						rayDataStorage[ index ].hit.objectIndex = max( hitResult.objectIndex, 0 );
+						${ ifFeature( 'FOG' )/* wgsl */`
+							if ( isFogScatter ) {
+
+								position = input.origin + input.direction * ( input.rayStart + input.scatterDist );
+								rayDataStorage[ index ].origin = position;
+
+							}
+						` }
+
+						// the MIS weight of the hit's emission against sampling it as a light from the previous vertex
+						var emissionWeight = 1.0;
+						if ( isMISWeighted && didHitSurface ) {
+
+							emissionWeight = ${ getEmissiveHitWeightFn }( input.origin, position, hitResult.normal, u32( hitResult.objectIndex ), hitResult.indices.w, input.misPdf );
+
+						}
+
+						rayDataStorage[ index ].emissionWeight = emissionWeight;
 
 						// next event estimation: choose one light or the environment by its estimated
-						// contribution. MaterialKernel evaluates the bsdf and enqueues the shadow ray.
+						// contribution. MaterialKernel evaluates the bsdf, or the phase function at a scatter
+						// event in fog, and enqueues the shadow ray
 						var lightPdf = 0.0;
 						if ( misEnabled != 0u ) {
 
-							let ruv = ${ rand3 }( ${ RNG_INDEX_DIRECT_LIGHT_SAMPLE } );
-							var selectionPdf = 0.0;
-							let lightIndex = ${ selectLightFn }( hitResult.position, envWeight, ruv.x, &selectionPdf );
-							if ( selectionPdf > 0.0 ) {
+							let lightRec = ${ sampleLightFn }( position, ${ rand4 }( ${ RNG_INDEX_DIRECT_LIGHT_SAMPLE } ) );
+							if ( lightRec.pdf > 0.0 ) {
 
-								var lightRec: ${ lightRecordStruct };
-								if ( envActive && lightIndex == lightsCount ) {
-
-									// the environment, sampled from its CDF, as a light of kind ENVIRONMENT
-									let envSample = ${ sampleEnvDir }( ruv.yz );
-									lightRec.direction = envSample.direction;
-									lightRec.emission = envSample.color;
-									lightRec.pdf = envSample.pdf;
-									lightRec.dist = ${ LIGHT_FAR_DISTANCE };
-									lightRec.lightType = ${ ENVIRONMENT_LIGHT_TYPE };
-
-								} else {
-
-									lightRec = ${ randomLightSampleFn }( lightIndex, hitResult.position, ruv.yz );
-
-								}
-
-								lightPdf = lightRec.pdf * selectionPdf;
+								lightPdf = lightRec.pdf;
 								rayDataStorage[ index ].lightDirection = lightRec.direction;
 								rayDataStorage[ index ].lightEmission = lightRec.emission;
 								rayDataStorage[ index ].lightDist = lightRec.dist;
@@ -280,20 +251,20 @@ export class LogicKernel extends ComputeKernel {
 
 						// the segment escaped the scene: gather the environment for opaque paths, or
 						// the background for camera segments and fully transmissive paths
-						if ( input.currentBounce > 0u && input.isFullyTransmissive == 0u ) {
+						if ( input.hit.bounce > 0u && input.isFullyTransmissive == 0u ) {
 
 							var misWeight = 1.0;
-							if ( isMISWeighted && envActive ) {
+							if ( isMISWeighted ) {
 
-								// match the env pdf scaling used by the NEE selection so the two estimators balance
-								let envPdf = ${ getEnvDirPdf }( input.direction ) * envWeight / lightTotalWeight;
-								misWeight = ${ misHeuristicFn }( input.scatterPdf, envPdf );
+								// weighted against the light sampling choosing the environment
+								let envPdf = ${ getEnvironmentPdfFn }( input.origin, input.direction );
+								misWeight = select( 1.0, ${ misHeuristicFn }( input.misPdf, envPdf ), envPdf > 0.0 );
 
 							}
 
 							let environment = ${ sampleEnvColor }( input.direction ).rgb * throughputColor * misWeight;
-							let contribution = ${ clampPathContributionFunc }( environment, input.currentBounce, clampDirect, clampIndirect );
-							resultColor += vec4f( contribution, 0.0 );
+							let environmentLight = ${ clampPathContributionFunc }( environment, input.hit.bounce );
+							resultColor += vec4f( environmentLight, 0.0 );
 
 						} else {
 
@@ -301,10 +272,10 @@ export class LogicKernel extends ComputeKernel {
 							// support multiple transparent background blending techniques
 							let rng = ${ rand2 }( ${ RNG_INDEX_BACKGROUND_SAMPLE } );
 							let bg = ${ sampleBackground }( input.direction, rng );
-							if ( input.currentBounce == 0u ) {
+							if ( input.hit.bounce == 0u ) {
 
 								// sample the background directly if this is the primary ray
-								let background = ${ clampPathContributionFunc }( bg.a * bg.rgb, input.currentBounce, clampDirect, clampIndirect );
+								let background = ${ clampPathContributionFunc }( bg.a * bg.rgb, input.hit.bounce );
 								resultColor = vec4f( background, bg.a );
 
 							} else {
@@ -315,17 +286,17 @@ export class LogicKernel extends ComputeKernel {
 								let transparency = ( 1.0 - bg.a ) * avg;
 
 								var misWeight = 1.0;
-								if ( misEnabled != 0u && envActive ) {
+								if ( misEnabled != 0u && ${ getEnvTotalSum }() > 0.0 && ${ envIntensityNode } > 0.0 ) {
 
 									let envPdf = ${ getEnvDirPdf }( input.direction );
-									misWeight = ${ misHeuristicFn }( input.scatterPdf, envPdf );
+									misWeight = ${ misHeuristicFn }( input.misPdf, envPdf );
 
 								}
 
 								if ( transmissiveBackground == ${ TRANSMISSIVE_BACKGROUND_ENVIRONMENT }u ) {
 
 									// display the env map through transmissive surfaces
-									let background = ${ clampPathContributionFunc }( env.rgb * throughputColor * misWeight, input.currentBounce, clampDirect, clampIndirect );
+									let background = ${ clampPathContributionFunc }( env.rgb * throughputColor * misWeight, input.hit.bounce );
 									resultColor = vec4f(
 										resultColor.rgb + background,
 										1.0,
@@ -334,7 +305,7 @@ export class LogicKernel extends ComputeKernel {
 								} else if ( transmissiveBackground == ${ TRANSMISSIVE_BACKGROUND_TRANSPARENT }u ) {
 
 									// fade the background by the throughput color average
-									let background = ${ clampPathContributionFunc }( bg.a * bg.rgb * throughputColor * misWeight, input.currentBounce, clampDirect, clampIndirect );
+									let background = ${ clampPathContributionFunc }( bg.a * bg.rgb * throughputColor * misWeight, input.hit.bounce );
 									resultColor = vec4f(
 										resultColor.rgb + background,
 										1.0 - transparency,
@@ -344,7 +315,7 @@ export class LogicKernel extends ComputeKernel {
 
 									// fade the background by the throughput color average, mixing in env lighting
 									var light = mix( env.rgb, bg.rgb, bg.a ) * misWeight;
-									let background = ${ clampPathContributionFunc }( light * throughputColor, input.currentBounce, clampDirect, clampIndirect );
+									let background = ${ clampPathContributionFunc }( light * throughputColor, input.hit.bounce );
 									resultColor = vec4f(
 										resultColor.rgb + background,
 										1.0 - transparency,
@@ -363,7 +334,7 @@ export class LogicKernel extends ComputeKernel {
 				}
 
 				// visible lights are opaque against a transparent background
-				resultColor += vec4f( lightHits, 0.0 );
+				resultColor += vec4f( lightHitColor, 0.0 );
 				if ( cameraHitLight ) {
 
 					resultColor.a = 1.0;
@@ -377,11 +348,21 @@ export class LogicKernel extends ComputeKernel {
 				if ( isTerminated ) {
 
 					// blend the finished sample into the output and free the slot for a new camera ray
+					// the color is updated in place, a layer per channel. Firefox doesn't accept storage textures as
+					// function arguments, so the binding is accessed directly
 					let sampleCount = storedSamples + 1;
-					let prevColor = textureLoad( ${ params.prevOutputTarget }, colorIndex );
+					let prevColor = vec4f(
+						textureLoad( ${ params.outputTarget }, colorIndex, 0 ).r,
+						textureLoad( ${ params.outputTarget }, colorIndex, 1 ).r,
+						textureLoad( ${ params.outputTarget }, colorIndex, 2 ).r,
+						textureLoad( ${ params.outputTarget }, colorIndex, 3 ).r,
+					);
 					let blendedColor = ${ weightedAlphaBlendFn }( prevColor, resultColor, 1.0 / f32( sampleCount ) );
 					textureStore( ${ params.sampleCountTarget }, indexUV, vec4( ${ SAMPLE_DISPATCHED_FLAG }u | sampleCount ) );
-					textureStore( ${ params.outputTarget }, colorIndex, blendedColor );
+					textureStore( ${ params.outputTarget }, colorIndex, 0, vec4f( blendedColor.r ) );
+					textureStore( ${ params.outputTarget }, colorIndex, 1, vec4f( blendedColor.g ) );
+					textureStore( ${ params.outputTarget }, colorIndex, 2, vec4f( blendedColor.b ) );
+					textureStore( ${ params.outputTarget }, colorIndex, 3, vec4f( blendedColor.a ) );
 
 					// the auxiliary images are blended the same way, in the same row order
 					if ( accumulateAux != 0u ) {
@@ -404,19 +385,24 @@ export class LogicKernel extends ComputeKernel {
 
 					}
 
-					rayDataStorage[ index ].objectIndex = - 1;
+					rayDataStorage[ index ].hit.objectIndex = - 1;
+					rayDataStorage[ index ].pixelIndex = ${ NO_PIXEL }u;
 
 				} else {
 
-					// show the path so far, which the first sample overwrites
-					if ( storedSamples == 0u ) {
+					// the low res preview shows the path so far, which the first sample overwrites
+					if ( lowResMode != 0u && storedSamples == 0u ) {
 
-						textureStore( ${ params.outputTarget }, colorIndex, resultColor );
+						textureStore( ${ params.outputTarget }, colorIndex, 0, vec4f( resultColor.r ) );
+						textureStore( ${ params.outputTarget }, colorIndex, 1, vec4f( resultColor.g ) );
+						textureStore( ${ params.outputTarget }, colorIndex, 2, vec4f( resultColor.b ) );
+						textureStore( ${ params.outputTarget }, colorIndex, 3, vec4f( resultColor.a ) );
 
 					}
 
 					rayDataStorage[ index ].resultColor = resultColor;
 					rayDataStorage[ index ].throughputColor = throughputColor;
+					rayDataStorage[ index ].cameraHitLight = select( 0u, 1u, cameraHitLight );
 
 				}
 

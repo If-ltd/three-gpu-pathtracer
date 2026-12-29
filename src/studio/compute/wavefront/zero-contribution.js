@@ -1,5 +1,5 @@
-import { pipelineWgslTagFn } from 'three-mesh-bvh/webgpu';
-import { wgslTagFn } from 'three-mesh-bvh/webgpu';
+import { pipelineWgslTagFn } from 'three-mesh-bvh/studio';
+import { wgslTagFn } from 'three-mesh-bvh/studio';
 
 export function createHasContributionFn(enabled) {
         // Test channels rather than multiplying: preserve tiny nonzero contributions

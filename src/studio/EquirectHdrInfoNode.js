@@ -1,8 +1,8 @@
-import { pipelineWgslFn, pipelineWgslTagFn } from 'three-mesh-bvh/webgpu';
+import { pipelineWgslFn, pipelineWgslTagFn } from 'three-mesh-bvh/studio';
 import { Matrix3 } from 'three/webgpu';
 import { texture, sampler, uniform, wgslFn, PI } from 'three/tsl';
-import { EquirectHdrInfoUniform } from '../uniforms/EquirectHdrInfoUniform.js';
-import { wgslTagFn } from 'three-mesh-bvh/webgpu';
+import { EquirectHdrInfoUniform } from './EquirectHdrInfoUniform.js';
+import { wgslTagFn } from 'three-mesh-bvh/studio';
 import { constants, environmentSampleStruct } from './nodes/structs.wgsl.js';
 import { equirectDirectionToUvFn, equirectUvToDirectionFn, luminanceFn } from './nodes/sampling.wgsl.js';
 

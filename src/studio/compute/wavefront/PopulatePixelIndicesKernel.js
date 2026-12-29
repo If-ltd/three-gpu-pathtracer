@@ -1,11 +1,11 @@
-import { pipelineWgslTagFn } from 'three-mesh-bvh/webgpu';
+import { pipelineWgslTagFn } from 'three-mesh-bvh/studio';
 import { bindPipelineShader } from './pipeline-shader.js';
 import { createPathStateAccessors } from './path-state.js';
 import { Vector2 } from 'three';
 import { StorageBufferAttribute } from 'three/webgpu';
 import { uniform, storage, globalId } from 'three/tsl';
 import { ComputeKernel } from '../ComputeKernel.js';
-import { wgslTagFn } from 'three-mesh-bvh/webgpu';
+import { wgslTagFn } from 'three-mesh-bvh/studio';
 import { rayDataStruct } from './structs.js';
 
 // Runs once per reset: assigns each of the first rayData-pool-count pixels to a path slot and parks

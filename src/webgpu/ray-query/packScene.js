@@ -1,5 +1,5 @@
 import { BackSide, ClampToEdgeWrapping, RGBAFormat, FloatType, HalfFloatType, DataUtils, SRGBColorSpace, UnsignedByteType, Vector2, Vector3 } from 'three';
-import { convertToStaticGeometry } from '../../core/utils/convertToStaticGeometry.js';
+import { convertToStaticGeometry } from './convertToStaticGeometry.js';
 
 export const VERTEX_BYTES = 80;
 export const PARAM_BYTES = 256;

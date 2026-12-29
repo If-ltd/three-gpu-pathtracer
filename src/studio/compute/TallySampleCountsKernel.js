@@ -1,7 +1,7 @@
-import { pipelineWgslTagFn } from 'three-mesh-bvh/webgpu';
+import { pipelineWgslTagFn } from 'three-mesh-bvh/studio';
 import { StorageBufferAttribute, StorageTexture, StructTypeNode } from 'three/webgpu';
 import { storage, textureStore, uniform, globalId } from 'three/tsl';
-import { wgslTagFn } from 'three-mesh-bvh/webgpu';
+import { wgslTagFn } from 'three-mesh-bvh/studio';
 import { ComputeKernel } from './ComputeKernel.js';
 import { SAMPLE_COUNT_MASK, SAMPLE_DISPATCHED_FLAG } from '../constants.js';
 

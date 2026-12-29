@@ -1,6 +1,6 @@
-import { pipelineWgsl, pipelineWgslFn, pipelineWgslTagFn } from 'three-mesh-bvh/webgpu';
+import { pipelineWgsl, pipelineWgslFn, pipelineWgslTagFn } from 'three-mesh-bvh/studio';
 import { uint, float, wgsl, wgslFn } from 'three/tsl';
-import { wgslTagFn } from 'three-mesh-bvh/webgpu';
+import { wgslTagFn } from 'three-mesh-bvh/studio';
 
 // References
 // - https://jcgt.org/published/0009/04/01/

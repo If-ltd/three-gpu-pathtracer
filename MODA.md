@@ -9,14 +9,17 @@ through upstream lifecycle hooks. A tag of the form
 `v<upstream-version>-moda.<revision>` publishes one npm archive and a manifest
 containing source revision and SHA-256. Studio pins the tagged artifact.
 
-## Three r187
+## WebGPU entries in 0.0.31
 
-The main WebGPU entry tracks upstream. Studio imports three-gpu-pathtracer/studio
-with three-mesh-bvh 0.9.18+moda.1. Its adaptive WaveFront pipeline keeps the
-Studio material, shadow and diffuse-buffer ABI. Upstream medium queues and
-auxiliary output changes remain in the upstream entry. Keep the Studio WGSL
-templates and the SDK Rust shader library in sync. Ray records use the first
-word of slot zero for the queue length. Pixel queues start with two u32 words.
+Use three-gpu-pathtracer/webgpu for the upstream WebGPU API and three-gpu-pathtracer/r3f
+for its React Three Fiber components. The package no longer provides a WebGL path tracer.
+
+Studio pairs three-gpu-pathtracer/studio with three-mesh-bvh/studio from 0.10.1+moda.1.
+This entry uses separate transform and vertex buffers, synchronous scene binding and the
+Studio HDR distribution textures. The native worker and the SDK Rust shader library
+consume that layout. Keep the WGSL template IDs, material fields and lighting outputs
+in sync. Ray records use the first word of slot zero for the queue length. Pixel queues
+start with two u32 words.
 
 The release payload includes the native crate and WGSL required by the ERP
 build. See native/README.md for selection rules and offline tests.

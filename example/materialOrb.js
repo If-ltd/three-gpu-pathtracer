@@ -5,10 +5,13 @@ import {
 	Vector3,
 	RectAreaLightNode,
 	AgXToneMapping,
+	BufferAttribute,
 } from 'three/webgpu';
 import { RectAreaLightTexturesLib } from 'three/examples/jsm/lights/RectAreaLightTexturesLib.js';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { WebGPUPathTracer } from 'three-gpu-pathtracer/webgpu';
+import { WebGPUPathTracer, OIDNDenoiser } from 'three-gpu-pathtracer/webgpu';
+import { GenerateMeshBVHWorker } from 'three-mesh-bvh/worker';
+import { initUNetFromURL } from 'oidn-webgpu';
 import { GUI } from 'three/examples/jsm/libs/lil-gui.module.min.js';
 import { LoaderElement } from './src/LoaderElement.js';
 import { MaterialOrbSceneLoader } from './src/MaterialOrbSceneLoader.js';
@@ -21,6 +24,8 @@ let camera, scene, loader;
 let gui, database, imgEl;
 
 const _color = new Color();
+const _bottomColor = new Color( 0xff0000 );
+const _topColor = new Color( 0xffb000 );
 const initialCameraPosition = new Vector3();
 const initialCameraTarget = new Vector3();
 
@@ -56,7 +61,7 @@ function getDefaultMaterialProperties() {
 		scatterAnisotropy: 0.0,
 		matte: false,
 		flatShading: false,
-		castShadow: true,
+		vertexColors: false,
 	};
 
 }
@@ -68,12 +73,10 @@ const params = {
 	materialProperties: getDefaultMaterialProperties(),
 
 	enable: true,
+	maxSamples: 16,
+	renderScale: 1,
 	displaySampleDensity: false,
 	overlayReference: false,
-	multipleImportanceSampling: true,
-	maxBounces: 15,
-	renderScale: 1,
-	filterGlossyFactor: 1,
 	frameBudget: 250000,
 };
 
@@ -83,7 +86,6 @@ if ( aspectRatio < 0.65 ) {
 
 	params.renderScale *= 0.5;
 	params.frameBudget = 100000;
-	params.multipleImportanceSampling = false;
 
 }
 
@@ -109,12 +111,24 @@ async function init() {
 
 	// path tracer
 	pathTracer = new WebGPUPathTracer( renderer );
+	pathTracer.setBVHWorker( GenerateMeshBVHWorker );
 	pathTracer.frameBudget = params.frameBudget;
+	pathTracer.renderScale = params.renderScale;
+	pathTracer.maxSamples = params.maxSamples;
 	pathTracer.addEventListener( 'progress', ( { stage, progress, samples } ) => {
 
 		loader.setStage( stage, progress, samples );
 
 	} );
+
+	// the library ships neither "oidn-webgpu" nor the network weights, so the app provides both
+	const denoiser = new OIDNDenoiser( {
+		initUNetFromURL,
+		auxWeightsUrl: new URL( './src/denoise/rt_hdr_alb_nrm.tza', import.meta.url ).toString(),
+		maxTileSize: 512,
+		dynamicTile: false,
+	} );
+	pathTracer.setDenoiser( denoiser );
 
 	scene = new Scene();
 
@@ -140,7 +154,22 @@ async function init() {
 	material = orb.material;
 
 	// the model ships without tangents, which anisotropy needs to orient its frame
-	orb.scene.getObjectByName( 'material_surface' ).geometry.computeTangents();
+	const surfaceGeometry = orb.scene.getObjectByName( 'material_surface' ).geometry;
+	surfaceGeometry.computeTangents();
+
+	// vertex colors from red at the bottom to orange yellow at the top
+	surfaceGeometry.computeBoundingBox();
+	const { min, max } = surfaceGeometry.boundingBox;
+	const position = surfaceGeometry.attributes.position;
+	const colors = new Float32Array( position.count * 3 );
+	for ( let i = 0; i < position.count; i ++ ) {
+
+		const t = ( position.getZ( i ) - min.z ) / ( max.z - min.z );
+		_color.lerpColors( _bottomColor, _topColor, t ).toArray( colors, i * 3 );
+
+	}
+
+	surfaceGeometry.setAttribute( 'color', new BufferAttribute( colors, 3 ) );
 
 	// move camera to the scene
 	scene.attach( camera );
@@ -164,7 +193,7 @@ async function init() {
 	loader.setCredits( CREDITS );
 
 	onParamsChange();
-	pathTracer.setScene( scene, camera );
+	await pathTracer.setScene( scene, camera );
 	onResize();
 	window.addEventListener( 'resize', onResize );
 
@@ -180,11 +209,17 @@ async function init() {
 
 	const ptFolder = gui.addFolder( 'Path Tracer' );
 	ptFolder.add( params, 'enable' );
+	ptFolder.add( params, 'maxSamples', 1, 100, 1 ).onChange( v => {
+
+		pathTracer.maxSamples = v;
+
+	} );
+	ptFolder.add( params, 'renderScale', 0.1, 1 ).onChange( v => {
+
+		pathTracer.renderScale = v;
+
+	} );
 	ptFolder.add( params, 'displaySampleDensity' );
-	ptFolder.add( params, 'multipleImportanceSampling' ).onChange( onParamsChange );
-	ptFolder.add( params, 'filterGlossyFactor', 0, 10 ).onChange( onParamsChange );
-	ptFolder.add( params, 'maxBounces', 1, 50, 1 ).onChange( onParamsChange );
-	ptFolder.add( params, 'renderScale', 0.1, 1 ).onChange( onParamsChange );
 	ptFolder.close();
 
 	const matFolder1 = gui.addFolder( 'Material Parameters' );
@@ -217,7 +252,7 @@ async function init() {
 	matFolder1.add( params.materialProperties, 'scatterAnisotropy', - 1.0, 1.0 ).onChange( onParamsChange );
 	matFolder1.add( params.materialProperties, 'matte' ).onChange( onParamsChange );
 	matFolder1.add( params.materialProperties, 'flatShading' ).onChange( onParamsChange );
-	matFolder1.add( params.materialProperties, 'castShadow' ).onChange( onParamsChange );
+	matFolder1.add( params.materialProperties, 'vertexColors' ).onChange( onParamsChange );
 	matFolder1.close();
 
 	animate();
@@ -303,6 +338,7 @@ function applyDatabaseMaterial( info ) {
 	if ( info.specularColor ) materialProperties.specularColor = toHex( info.specularColor[ 0 ].color[ 0 ].color );
 	if ( 'metalness' in info ) materialProperties.metalness = info.metalness;
 	if ( 'roughness' in info ) materialProperties.roughness = info.roughness;
+	if ( 'diffuseRoughness' in info ) materialProperties.diffuseRoughness = info.diffuseRoughness;
 	if ( 'ior' in info ) materialProperties.ior = info.ior;
 	if ( 'transmission' in info ) materialProperties.transmission = info.transmission;
 
@@ -420,16 +456,11 @@ function onParamsChange() {
 	material.anisotropyRotation = materialProperties.anisotropyRotation;
 	material.transparent = material.opacity < 1;
 	material.flatShading = materialProperties.flatShading;
-
-	pathTracer.multipleImportanceSampling = params.multipleImportanceSampling;
-	pathTracer.filterGlossyFactor = params.filterGlossyFactor;
-	pathTracer.maxBounces = params.maxBounces;
-	pathTracer.renderScale = params.renderScale;
+	material.vertexColors = materialProperties.vertexColors;
 
 	// note: custom properties
 	material.diffuseRoughness = materialProperties.diffuseRoughness;
 	material.matte = materialProperties.matte;
-	material.castShadow = materialProperties.castShadow;
 
 	// volume scattering, following the "KHR_materials_scatter" proposal
 	material.scatterStrength = materialProperties.scatterStrength;

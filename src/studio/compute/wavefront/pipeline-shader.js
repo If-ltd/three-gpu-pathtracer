@@ -1,4 +1,4 @@
-import { wgslTagFn } from 'three-mesh-bvh/webgpu';
+import { wgslTagFn } from 'three-mesh-bvh/studio';
 
 // Rust supplies algorithm source; this host adapter only binds existing Three
 // nodes. No eval, device creation, resource allocation or CPU readback.

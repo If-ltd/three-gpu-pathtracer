@@ -1,10 +1,10 @@
-import { pipelineWgslTagFn } from 'three-mesh-bvh/webgpu';
+import { pipelineWgslTagFn } from 'three-mesh-bvh/studio';
 import { bindPipelineShader } from './pipeline-shader.js';
 import { createPathStateAccessors } from './path-state.js';
 import { StorageBufferAttribute } from 'three/webgpu';
 import { uniform, storage, globalId } from 'three/tsl';
 import { ComputeKernel } from '../ComputeKernel.js';
-import { wgslTagFn } from 'three-mesh-bvh/webgpu';
+import { wgslTagFn } from 'three-mesh-bvh/studio';
 import { rayDataStruct } from './structs.js';
 
 // Moves pixels between a range of path slots and the queue when the pool is resized. Slots added

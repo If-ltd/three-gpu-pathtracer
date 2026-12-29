@@ -1,7 +1,7 @@
-import { pipelineWgslTagFn } from 'three-mesh-bvh/webgpu';
+import { pipelineWgslTagFn } from 'three-mesh-bvh/studio';
 import { Matrix4 } from 'three';
 import { uniform, PI } from 'three/tsl';
-import { wgslTagFn, rayStruct } from 'three-mesh-bvh/webgpu';
+import { wgslTagFn, rayStruct } from 'three-mesh-bvh/studio';
 import { EquirectCamera } from '../../objects/EquirectCamera.js';
 
 EquirectCamera.prototype.getCameraRayFn = function getCameraRayFn() {

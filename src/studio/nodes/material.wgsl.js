@@ -1,4 +1,4 @@
-import { pipelineWgslFn, pipelineWgslTagFn } from 'three-mesh-bvh/webgpu';
+import { pipelineWgslFn, pipelineWgslTagFn } from 'three-mesh-bvh/studio';
 import { wgslFn, mat3 } from 'three/tsl';
 import {
 	inverseMat3x3Func,
@@ -22,7 +22,7 @@ import {
 	ggxShadowMaskG1Func,
 } from './ggx.wgsl.js';
 import { constants, surfaceRecordStruct, transmissionFresnelStruct } from './structs.wgsl.js';
-import { wgslTagFn } from 'three-mesh-bvh/webgpu';
+import { wgslTagFn } from 'three-mesh-bvh/studio';
 
 // Correct the shading normal to prevent scattering rays below the geometry surface by bending
 // the normal towards the geometry normal such that the perfect reflection ray is just above the

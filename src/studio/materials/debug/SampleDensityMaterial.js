@@ -1,7 +1,7 @@
-import { pipelineWgslTagFn } from 'three-mesh-bvh/webgpu';
+import { pipelineWgslTagFn } from 'three-mesh-bvh/studio';
 import { MeshBasicNodeMaterial, NoBlending, StorageTexture } from 'three/webgpu';
 import { uv, varying, texture, uniform } from 'three/tsl';
-import { wgslTagFn } from 'three-mesh-bvh/webgpu';
+import { wgslTagFn } from 'three-mesh-bvh/studio';
 import { heatColorFn } from '../../nodes/debugBounds.wgsl.js';
 import { SAMPLE_COUNT_MASK } from '../../constants.js';
 

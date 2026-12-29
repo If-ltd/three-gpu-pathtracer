@@ -1,6 +1,6 @@
 import { StorageBufferAttribute, StructTypeNode } from 'three/webgpu';
 import { storage } from 'three/tsl';
-import { pipelineWgslTagFn } from 'three-mesh-bvh/webgpu';
+import { pipelineWgslTagFn } from 'three-mesh-bvh/studio';
 
 const nodeStruct = new StructTypeNode( {
 	lx: 'vec4f', ly: 'vec4f', lz: 'vec4f',

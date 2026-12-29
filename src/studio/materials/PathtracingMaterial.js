@@ -1,5 +1,5 @@
-import { pipelineWgslTagFn } from 'three-mesh-bvh/webgpu';
-import { wgslTagFn } from 'three-mesh-bvh/webgpu';
+import { pipelineWgslTagFn } from 'three-mesh-bvh/studio';
+import { wgslTagFn } from 'three-mesh-bvh/studio';
 import { rand2, RNG_INDEX_SCATTER_DIRECTION } from '../nodes/random.wgsl.js';
 import { diffuseDirectionFunc } from '../nodes/sampling.wgsl.js';
 

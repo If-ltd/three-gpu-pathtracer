@@ -1,4 +1,4 @@
-import { pipelineWgsl, pipelineWgslFn } from 'three-mesh-bvh/webgpu';
+import { pipelineWgsl, pipelineWgslFn } from 'three-mesh-bvh/studio';
 import { wgsl, wgslFn } from 'three/tsl';
 
 const pcgStateStruct = pipelineWgsl(175, ["\n\n\tstruct PcgState {\n\t\ts0: vec4u,\n\t\ts1: vec4u,\n\t};\n\n\tvar<private> g_state: PcgState;\n"], [], []);

@@ -1,4 +1,4 @@
-import { pipelineWgslFn } from 'three-mesh-bvh/webgpu';
+import { pipelineWgslFn } from 'three-mesh-bvh/studio';
 import { wgslFn } from 'three/tsl';
 import { constants } from './structs.wgsl.js';
 

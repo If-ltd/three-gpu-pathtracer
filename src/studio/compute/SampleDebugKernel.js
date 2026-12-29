@@ -1,4 +1,4 @@
-import { pipelineWgslFn } from 'three-mesh-bvh/webgpu';
+import { pipelineWgslFn } from 'three-mesh-bvh/studio';
 import { StorageTexture } from 'three/webgpu';
 import { ComputeKernel } from './ComputeKernel.js';
 import { textureStore, wgslFn, globalId, uniform } from 'three/tsl';

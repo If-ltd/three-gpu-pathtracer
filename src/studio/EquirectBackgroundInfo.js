@@ -1,7 +1,7 @@
-import { pipelineWgslTagFn } from 'three-mesh-bvh/webgpu';
+import { pipelineWgslTagFn } from 'three-mesh-bvh/studio';
 import { DataTexture, LinearFilter, Matrix4, RGBAFormat, RepeatWrapping } from 'three';
 import { sampler, texture, uniform } from 'three/tsl';
-import { wgslTagFn } from 'three-mesh-bvh/webgpu';
+import { wgslTagFn } from 'three-mesh-bvh/studio';
 import { equirectDirectionToUvFn, sampleHemisphereFn } from './nodes/sampling.wgsl.js';
 
 export class EquirectBackgroundInfo {

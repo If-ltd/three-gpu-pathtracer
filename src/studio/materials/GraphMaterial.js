@@ -1,8 +1,8 @@
-import { pipelineWgslFn, pipelineWgslTagCode, pipelineWgslTagFn } from 'three-mesh-bvh/webgpu';
+import { pipelineWgslFn, pipelineWgslTagCode, pipelineWgslTagFn } from 'three-mesh-bvh/studio';
 import { Color, SRGBColorSpace, Vector2 } from 'three';
 import { MeshBasicNodeMaterial, StorageBufferAttribute } from 'three/webgpu';
 import { globalId, storage, uniform, uv, varying, wgslFn } from 'three/tsl';
-import { wgslTagFn, wgslTagCode } from 'three-mesh-bvh/webgpu';
+import { wgslTagFn, wgslTagCode } from 'three-mesh-bvh/studio';
 
 // pastel palette evenly spaced along the color wheel, looped when there are more graphs
 const GRAPH_COLOR_COUNT = 10;

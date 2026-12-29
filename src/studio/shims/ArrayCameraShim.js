@@ -1,7 +1,7 @@
-import { pipelineWgslTagFn } from 'three-mesh-bvh/webgpu';
+import { pipelineWgslTagFn } from 'three-mesh-bvh/studio';
 import { ArrayCamera, Matrix4, Vector4, WebGPUCoordinateSystem } from 'three';
 import { uniformArray, int } from 'three/tsl';
-import { ndcToCameraRay, rayStruct, wgslTagFn } from 'three-mesh-bvh/webgpu';
+import { ndcToCameraRay, rayStruct, wgslTagFn } from 'three-mesh-bvh/studio';
 
 ArrayCamera.prototype.getCameraRayFn = function getCameraRayFn() {
 

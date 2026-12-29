@@ -149,11 +149,10 @@ const envMaps = {
 
 const params = {
 
-	multipleImportanceSampling: true,
 	renderScale: 1,
+	interpolateDisplay: true,
 	randomStrategy: 'Sobol',
 	frameBudget: 250000,
-	adaptiveFrameBudget: true,
 
 	model: '',
 
@@ -168,7 +167,6 @@ const params = {
 	lighting: 'none',
 
 	enable: true,
-	maxBounces: 15,
 	pause: false,
 	maxSamples: 16,
 
@@ -266,11 +264,8 @@ async function init() {
 	// path tracer
 	pathTracer = new WebGPUPathTracer( renderer );
 	pathTracer.setBVHWorker( GenerateMeshBVHWorker );
-	pathTracer.asyncCompile = true;
 	pathTracer.frameBudget = params.frameBudget;
-	pathTracer.adaptiveFrameBudget = params.adaptiveFrameBudget;
 	pathTracer.maxSamples = params.maxSamples;
-	pathTracer.setMultipleImportanceSampling( params.multipleImportanceSampling );
 
 	pathTracer.addEventListener( 'progress', ( { stage, progress, samples } ) => {
 
@@ -509,7 +504,6 @@ function alignBackdropToCamera() {
 
 function onParamsChange() {
 
-	pathTracer.maxBounces = params.maxBounces;
 	pathTracer.renderScale = params.renderScale;
 
 	const transparent = params.background === 'transparent';
@@ -540,7 +534,6 @@ function onParamsChange() {
 
 	pathTracer.updateMaterials();
 	pathTracer.updateEnvironment();
-	pathTracer.setMultipleImportanceSampling( params.multipleImportanceSampling );
 
 }
 
@@ -637,25 +630,18 @@ function buildGui() {
 	const pathTracingFolder = gui.addFolder( 'Path Tracer' );
 	pathTracingFolder.add( params, 'enable' );
 	pathTracingFolder.add( params, 'pause' );
-	pathTracingFolder.add( params, 'maxBounces', 1, 50, 1 ).onChange( onParamsChange );
 	pathTracingFolder.add( params, 'renderScale', 0.1, 1.0, 0.01 ).onChange( onParamsChange );
-	const frameBudgetController = pathTracingFolder.add( params, 'frameBudget', 50000, 2000000, 50000 ).onChange( v => {
+	pathTracingFolder.add( params, 'interpolateDisplay' ).onChange( v => {
 
-		pathTracer.frameBudget = v;
-
-	} ).listen().disable( params.adaptiveFrameBudget );
-	pathTracingFolder.add( params, 'adaptiveFrameBudget' ).onChange( v => {
-
-		pathTracer.adaptiveFrameBudget = v;
-		frameBudgetController.enable( ! v );
+		pathTracer.interpolateDisplay = v;
 
 	} );
-	pathTracingFolder.add( params, 'maxSamples', 0, 500, 1 ).onChange( v => {
+	pathTracingFolder.add( params, 'frameBudget', 50000, 2000000, 50000 ).listen().disable();
+	pathTracingFolder.add( params, 'maxSamples', 1, 100, 1 ).onChange( v => {
 
 		pathTracer.maxSamples = v;
 
 	} );
-	pathTracingFolder.add( params, 'multipleImportanceSampling' ).onChange( onParamsChange );
 	pathTracingFolder.add( params, 'randomStrategy', Object.keys( RANDOM_STRATEGIES ) ).onChange( v => {
 
 		pathTracer.setRandom( RANDOM_STRATEGIES[ v ] );
@@ -828,6 +814,12 @@ async function updateModel() {
 
 		model.traverse( c => {
 
+			if ( c.isBatchedMesh ) {
+
+				c.dispose();
+
+			}
+
 			if ( c.material ) {
 
 				const material = c.material;
@@ -852,11 +844,19 @@ async function updateModel() {
 
 	try {
 
-		model = await loadModel( modelInfo.url, v => {
+		if ( modelInfo.generateScene ) {
 
-			loader.setProgress( 'Loading', v );
+			model = await modelInfo.generateScene();
 
-		}, modelInfo.fileMap );
+		} else {
+
+			model = await loadModel( modelInfo.url, v => {
+
+				loader.setProgress( 'Loading', v );
+
+			}, modelInfo.fileMap );
+
+		}
 
 	} catch ( err ) {
 
@@ -902,14 +902,16 @@ async function updateModel() {
 	const scale = 1 / sphere.radius;
 	model.scale.setScalar( scale );
 	model.position.multiplyScalar( scale );
-	box.setFromObject( model, true );
+
+	// the precise bounds of a BatchedMesh don't include its instances
+	box.setFromObject( model, ! modelInfo.generateScene );
 
 	// attenuation and light dimensions are measured in world units and ignore the object
 	// hierarchy scale, so they must be scaled with the model
 	const scaledMaterials = new Set();
 	model.traverse( c => {
 
-		if ( c.material && ! scaledMaterials.has( c.material ) ) {
+		if ( c.material && 'attenuationDistance' in c.material && ! scaledMaterials.has( c.material ) ) {
 
 			scaledMaterials.add( c.material );
 			c.material.attenuationDistance *= scale;
@@ -952,7 +954,7 @@ async function updateModel() {
 
 	alignBackdropToCamera();
 
-	await pathTracer.setSceneAsync( scene, activeCamera );
+	await pathTracer.setScene( scene, activeCamera );
 
 	// otherwise the "rendering" progress event hides the loading line
 	if ( ! params.enable ) {

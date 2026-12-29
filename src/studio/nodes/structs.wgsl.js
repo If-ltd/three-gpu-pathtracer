@@ -1,4 +1,4 @@
-import { pipelineWgsl } from 'three-mesh-bvh/webgpu';
+import { pipelineWgsl } from 'three-mesh-bvh/studio';
 import { wgsl } from 'three/tsl';
 import { StructTypeNode } from 'three/webgpu';
 

@@ -7,7 +7,7 @@ export const RNG_INDEX_DIRECT_LIGHT_SAMPLE = 5;
 export const RNG_INDEX_RUSSIAN_ROULETTE = 6;
 export const RNG_INDEX_DISPERSION_WAVELENGTH = 7;
 export const RNG_INDEX_ALPHA_TEST = 50;
-import { contextProxyFn } from 'three-mesh-bvh/webgpu';
+import { contextProxyFn } from 'three-mesh-bvh/studio';
 import * as sobol from './rand/sobol.wgsl.js';
 
 // Wrap random functions in context-proxies that will retrieve the functions from

@@ -1,9 +1,9 @@
-import { pipelineWgslTagFn } from 'three-mesh-bvh/webgpu';
+import { pipelineWgslTagFn } from 'three-mesh-bvh/studio';
 import { Storage3DTexture, RGBAFormat, LinearFilter, HalfFloatType, MathUtils } from 'three/webgpu';
 import { storageTexture3D, globalId, uniform, texture3D, sampler } from 'three/tsl';
 import { turquinIntegralFn } from './nodes/material.wgsl.js';
 import { ComputeKernel } from './compute/ComputeKernel.js';
-import { wgslTagFn, proxyFn } from 'three-mesh-bvh/webgpu';
+import { wgslTagFn, proxyFn } from 'three-mesh-bvh/studio';
 
 const RESOLUTION = 32;
 const WORKGROUP_SIZE = 16;

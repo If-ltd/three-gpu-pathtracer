@@ -1,4 +1,4 @@
-import { pipelineWgslFn } from 'three-mesh-bvh/webgpu';
+import { pipelineWgslFn } from 'three-mesh-bvh/studio';
 import { MeshBasicNodeMaterial, DataTexture, NoBlending } from 'three/webgpu';
 import { uv, varying, texture, uniform, wgslFn } from 'three/tsl';
 

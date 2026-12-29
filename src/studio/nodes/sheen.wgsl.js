@@ -1,5 +1,5 @@
-import { pipelineWgslTagFn } from 'three-mesh-bvh/webgpu';
-import { wgslTagFn } from 'three-mesh-bvh/webgpu';
+import { pipelineWgslTagFn } from 'three-mesh-bvh/studio';
+import { wgslTagFn } from 'three-mesh-bvh/studio';
 import { surfaceRecordStruct } from './structs.wgsl.js';
 
 // TODO: LTC sheen (Zeltner et al. 2022, "Practical Multiple-Scattering Sheen Using Linearly

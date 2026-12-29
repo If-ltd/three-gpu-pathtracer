@@ -1,5 +1,5 @@
-import { pipelineWgslTagFn } from 'three-mesh-bvh/webgpu';
-import { wgslTagFn } from 'three-mesh-bvh/webgpu';
+import { pipelineWgslTagFn } from 'three-mesh-bvh/studio';
+import { wgslTagFn } from 'three-mesh-bvh/studio';
 import { rayDataStruct } from './structs.js';
 
 // Each scalar component occupies a contiguous plane of path slots. Integer and

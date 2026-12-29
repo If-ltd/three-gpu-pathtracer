@@ -1,8 +1,8 @@
-import { pipelineWgslTagFn } from 'three-mesh-bvh/webgpu';
+import { pipelineWgslTagFn } from 'three-mesh-bvh/studio';
 import { bindPipelineShader } from './pipeline-shader.js';
 import { StorageBufferAttribute } from 'three/webgpu';
 import { storage, uniform, globalId } from 'three/tsl';
-import { proxy, wgslTagFn } from 'three-mesh-bvh/webgpu';
+import { proxy, wgslTagFn } from 'three-mesh-bvh/studio';
 import { ComputeKernel } from '../ComputeKernel.js';
 import { rayDataStruct } from './structs.js';
 import { createPathStateAccessors } from './path-state.js';

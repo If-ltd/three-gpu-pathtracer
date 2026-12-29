@@ -1,7 +1,7 @@
-import { pipelineWgslFn, pipelineWgslTagFn } from 'three-mesh-bvh/webgpu';
+import { pipelineWgslFn, pipelineWgslTagFn } from 'three-mesh-bvh/studio';
 import { MeshBasicNodeMaterial, NoToneMapping, StorageTexture } from 'three/webgpu';
 import { uv, varying, texture, vec4, toneMapping, uniform, wgslFn } from 'three/tsl';
-import { wgslTagFn } from 'three-mesh-bvh/webgpu';
+import { wgslTagFn } from 'three-mesh-bvh/studio';
 
 // TODO: we could fall back to hardware-based filtering if available but it has to be specifically
 // requested and available on the renderer which we don't have access to immediately. It's possible this

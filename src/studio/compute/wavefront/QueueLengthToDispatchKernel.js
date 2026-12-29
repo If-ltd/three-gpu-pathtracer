@@ -1,9 +1,9 @@
-import { pipelineWgslTagFn } from 'three-mesh-bvh/webgpu';
+import { pipelineWgslTagFn } from 'three-mesh-bvh/studio';
 import { bindPipelineShader } from './pipeline-shader.js';
 import { IndirectStorageBufferAttribute, StorageBufferAttribute } from 'three/webgpu';
 import { storage } from 'three/tsl';
 import { ComputeKernel } from '../ComputeKernel.js';
-import { wgslTagFn } from 'three-mesh-bvh/webgpu';
+import { wgslTagFn } from 'three-mesh-bvh/studio';
 import { rayQueueAtomicStruct } from './structs.js';
 
 // Converts a queue's atomic length counter into indirect dispatch arguments so the trace kernels can

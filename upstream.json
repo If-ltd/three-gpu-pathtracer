@@ -1,25 +1,24 @@
 {
   "name": "three-gpu-pathtracer",
-  "version": "0.0.28",
+  "version": "0.0.31",
   "dist": {
-    "shasum": "73696dd6474b116ac8c5f1e12f54c139eec80bb6",
-    "tarball": "https://registry.npmjs.org/three-gpu-pathtracer/-/three-gpu-pathtracer-0.0.28.tgz",
-    "fileCount": 161,
-    "integrity": "sha512-Ybfa6qpRIU2QP4EXQJaawYZzVN4raSFqsr9qhXXVSiCi59fjef0pyyXztYYWqAnX7bweKmD70p2xMEWehl019A==",
+    "shasum": "a8d02b08da99b36319ceba926d50ee88e7151612",
+    "tarball": "https://registry.npmjs.org/three-gpu-pathtracer/-/three-gpu-pathtracer-0.0.31.tgz",
+    "fileCount": 129,
+    "integrity": "sha512-zYc6oaTd967fNE0zIW8F4+nFcsuW5yLaFivYsohU/hvDehMgXSdAnZJ44kQ5nvWJ1ZwcL05ooHsi/xJq/CV0NQ==",
     "signatures": [
       {
-        "sig": "MEUCIDcH2+wgiD2c7NHIZ1JJu6YMdwxGZpWZFyTRzx999aMyAiEA48zqCiSoURRkWpI5QRUExNlBKQJWyTXNxITve1G/O+I=",
+        "sig": "MEUCIQDyCpWiFTEKtbBRUy2JjUTAVAhgt6doydg8sRQ9tBgAbwIgJIu9PA4hLLvvXrRWgCfRPU1nMUIMNt37LgVt6kPv2jY=",
         "keyid": "SHA256:DhQ8wR5APBvFHLF/+Tc+AYvPOdTpcIDqOhxsBHRwC7U"
       },
       {
         "keyid": "SHA256:DhQ8wR5APBvFHLF/+Tc+AYvPOdTpcIDqOhxsBHRwC7U",
-        "sig": "MEUCIHWcT2I8kufiBpPcQNqKnCDzENIZCE8KjWqeWlpiH0MOAiEAgz0l8ov+Bu+euKvRWJF8n4kmBZi4jRb6kGOrvgl/YWY="
+        "sig": "MEQCIFDppZRUacZIwnWH1dO4+mhNmQFl875BIBqK1vkDX3PeAiAHLDO/vhNBKZ0GeeoHYAOYuLFIMHIsDLPSKnGArNYyVw=="
       }
     ],
-    "unpackedSize": 2076027,
-    "size": 469592
+    "unpackedSize": 749152
   },
-  "gitHead": "9f5b910d5c19e9d0dd9bd200097eec9893f208c7",
+  "gitHead": "398074a75a0c3ea91d87579c518eb99082c49d4b",
   "license": "MIT",
   "source": "https://github.com/gkjohnson/three-gpu-pathtracer"
 }
