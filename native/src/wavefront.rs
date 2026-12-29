@@ -9,7 +9,6 @@ use wgpu::{Device, Queue, TextureFormat as Format, TextureUsages as Usage};
 #[path = "wavefront_oidn.rs"]
 mod oidn;
 
-const MAX_BYTES: usize = 512 << 20;
 const STATS: u64 = 32;
 const STEPS: usize = 32;
 // A few long paths can outlive the first two-sample motion batch.
@@ -60,12 +59,19 @@ enum Resource {
         offset: Option<usize>,
     },
     Mesh,
+    Atlas {
+        reuse: usize,
+        pages: Vec<[u32; 5]>,
+        offset: usize,
+    },
     Sampler {
         wrap: [u32; 3],
         min: u32,
         mag: u32,
     },
     Texture {
+        #[serde(default)]
+        atlas: bool,
         format: String,
         width: u32,
         height: u32,
@@ -103,13 +109,15 @@ struct Stage {
 enum Binding {
     Buffer(wgpu::Buffer),
     Texture(wgpu::Texture, wgpu::TextureView),
+    // A writable print atlas belongs to one session, never the shared content cache.
+    Atlas(wgpu::Texture, wgpu::TextureView),
     Sampler(wgpu::Sampler),
 }
 impl Binding {
     fn resource(&self) -> wgpu::BindingResource<'_> {
         match self {
             Self::Buffer(b) => b.as_entire_binding(),
-            Self::Texture(_, v) => wgpu::BindingResource::TextureView(v),
+            Self::Texture(_, v) | Self::Atlas(_, v) => wgpu::BindingResource::TextureView(v),
             Self::Sampler(s) => wgpu::BindingResource::Sampler(s),
         }
     }
@@ -121,7 +129,7 @@ impl Binding {
         }
     }
     fn texture(&self) -> Result<&wgpu::Texture> {
-        if let Self::Texture(t, _) = self {
+        if let Self::Texture(t, _) | Self::Atlas(t, _) = self {
             Ok(t)
         } else {
             Err("Expected texture".into())
@@ -232,8 +240,14 @@ impl Gpu {
         previous: &[Binding],
         clear: Option<&mut wgpu::CommandEncoder>,
     ) -> Result<Binding> {
-        let buffer = |size: usize, offset: Option<usize>, usage| -> Result<Binding> {
-            if size == 0 || size > MAX_BYTES || size % 4 != 0 {
+        let buffer = |size: usize, offset: Option<usize>, usage: BufferUsages| -> Result<Binding> {
+            let limits = self.device.limits();
+            let limit = if usage.contains(BufferUsages::UNIFORM) {
+                u64::from(limits.max_uniform_buffer_binding_size)
+            } else {
+                limits.max_storage_buffer_binding_size
+            };
+            if size == 0 || size as u64 > limit.min(limits.max_buffer_size) || size % 4 != 0 {
                 return Err("Invalid WaveFront buffer".into());
             }
             let b = if let Some(start) = offset {
@@ -337,7 +351,33 @@ impl Gpu {
                     },
                 )))
             }
+            Resource::Atlas {
+                reuse,
+                pages,
+                offset,
+            } => {
+                let Some(binding @ Binding::Atlas(texture, _)) = previous.get(reuse) else {
+                    return Err("Missing private atlas".into());
+                };
+                let patches = atlas_patch(data, offset, &pages, texture.size())?;
+                for (origin, size, pixels) in patches {
+                    let mut dst = texture.as_image_copy();
+                    dst.origin = origin;
+                    self.queue.write_texture(
+                        dst,
+                        pixels,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some((size.width * 4).next_multiple_of(256)),
+                            rows_per_image: Some(size.height),
+                        },
+                        size,
+                    );
+                }
+                Ok(binding.clone())
+            }
             Resource::Texture {
+                atlas,
                 format,
                 width,
                 height,
@@ -351,6 +391,15 @@ impl Gpu {
             } => {
                 if let Some(i) = reuse {
                     return Ok(previous.get(i).ok_or("Missing cached texture")?.clone());
+                }
+                if atlas
+                    && (storage
+                        || !array
+                        || levels != 1
+                        || dimension != "2d"
+                        || format != "rgba8unorm")
+                {
+                    return Err("Invalid private atlas layout".into());
                 }
                 let format = match format.as_str() {
                     "rgba32float" => Format::Rgba32Float,
@@ -395,20 +444,22 @@ impl Gpu {
                             .ok_or("Texture overflow")?;
                     }
                     let bytes = data.get(start..end).ok_or("Missing mip data")?;
-                    if let Some(i) = self.cache.iter().position(|entry| {
-                        let Binding::Texture(t, _) = &entry.binding else {
-                            return false;
-                        };
-                        entry.array == array
-                            && t.format() == format
-                            && t.dimension() == dimension
-                            && t.size() == size
-                            && t.mip_level_count() == levels
-                            && entry.bytes == bytes
-                    }) {
+                    if !atlas
+                        && let Some(i) = self.cache.iter().position(|entry| {
+                            let Binding::Texture(t, _) = &entry.binding else {
+                                return false;
+                            };
+                            entry.array == array
+                                && t.format() == format
+                                && t.dimension() == dimension
+                                && t.size() == size
+                                && t.mip_level_count() == levels
+                                && entry.bytes == bytes
+                        })
+                    {
                         return Ok(self.reuse(i));
                     }
-                    if bytes.len() <= CACHE_BUDGET {
+                    if !atlas && bytes.len() <= CACHE_BUDGET {
                         source = Some(bytes);
                     }
                 }
@@ -455,6 +506,9 @@ impl Gpu {
                     dimension: array.then_some(wgpu::TextureViewDimension::D2Array),
                     ..Default::default()
                 });
+                if atlas {
+                    return Ok(Binding::Atlas(texture, view));
+                }
                 let binding = Binding::Texture(texture, view);
                 if let Some(bytes) = source {
                     self.remember(bytes, array, &binding);
@@ -464,7 +518,7 @@ impl Gpu {
         }
     }
 
-    // Front-load independent Metal compilations. The cache is shared by both
+    // Front-load independent pipeline compilations. The cache is shared by both
     // sessions, while validation scopes belong to the compiling thread.
     fn programs(&mut self, sources: Vec<String>) -> Result<Vec<Program>> {
         let mut missing: Vec<_> = sources
@@ -472,7 +526,11 @@ impl Gpu {
             .filter(|s| !self.pipelines.contains_key(*s))
             .collect();
         if !missing.is_empty() {
-            let workers = if cfg!(target_os = "macos") { 4 } else { 1 };
+            let workers = if cfg!(target_os = "macos") || cfg!(windows) {
+                4
+            } else {
+                1
+            };
             // A pair of large adjacent traversal programs used to serialize
             // in one chunk. Start the longest sources first on separate workers.
             // The cache key remains the complete source, independent of job order.
@@ -503,7 +561,7 @@ impl Gpu {
                         .collect();
                     let mut programs = compile(0)?;
                     for job in jobs {
-                        programs.extend(job.join().map_err(|_| "Metal compiler thread failed")??);
+                        programs.extend(job.join().map_err(|_| "GPU compiler thread failed")??);
                     }
                     Ok::<_, String>(programs)
                 })?
@@ -885,7 +943,7 @@ impl Plan {
         let bytes = (size.width * 16).next_multiple_of(256) as u64
             * size.height as u64
             * planes.len() as u64;
-        if bytes + STATS + 16 > MAX_BYTES as u64 {
+        if bytes > gpu.device.limits().max_buffer_size || bytes + STATS + 16 > u32::MAX as u64 {
             return Err("Output too large".into());
         }
         for (i, stage) in graph.stages.iter().enumerate() {
@@ -1316,13 +1374,28 @@ struct Session {
     plan: Option<Plan>,
     labels: Vec<String>,
 }
-pub(super) fn first_open(input: &mut impl Read) -> Result<u32> {
+pub(super) const BUDGET: u32 = 4;
+pub(super) fn command(input: &mut impl Read) -> Result<(u32, u32)> {
     let mut header = [0; 8];
     input.read_exact(&mut header)?;
-    if word(&header, 0) != OPEN || word(&header, 1) == 0 {
+    Ok((word(&header, 0), word(&header, 1)))
+}
+
+pub(super) fn first_open(
+    mut cmd: (u32, u32),
+    adapter: &wgpu::Adapter,
+    query: bool,
+    input: &mut impl Read,
+    output: &mut impl Write,
+) -> Result<u32> {
+    while cmd == (BUDGET, 0) {
+        budget::Budget::read(adapter, query).send(output)?;
+        cmd = command(input)?;
+    }
+    if cmd.0 != OPEN || cmd.1 == 0 {
         return Err("Expected session open".into());
     }
-    Ok(word(&header, 1))
+    Ok(cmd.1)
 }
 
 pub fn run(
@@ -1382,6 +1455,7 @@ pub fn run(
     };
     let mut sessions = HashMap::new();
     let mut initial = Some(vertices);
+    let mut limits = budget::Budget::read(adapter, rt);
     loop {
         let (op, id) = if initial.is_some() {
             (OPEN, first)
@@ -1396,13 +1470,18 @@ pub fn run(
             (word(&prefix, 0), word(&prefix, 1))
         };
         match op {
+            BUDGET if id == 0 => {
+                limits = budget::Budget::read(adapter, rt);
+                limits.send(&mut output)?;
+                continue;
+            }
             OPEN => {
                 if sessions.len() >= 2 || sessions.contains_key(&id) {
                     return Err("Invalid session open".into());
                 }
                 let data = match initial.take() {
                     Some(v) => v,
-                    None => candidates::read_geometry(&mut input)?,
+                    None => candidates::read_geometry(&mut input, limits.geometry)?,
                 };
                 let geometry = gpu.geometry(data, &sessions);
                 sessions.insert(
@@ -1433,7 +1512,7 @@ pub fn run(
         input.read_exact(&mut header[1..])?;
         let len = word(&header, 0) as usize;
         let json = word(&header, 1) as usize;
-        if len > MAX_BYTES || json > len {
+        if len + header.len() > limits.packet || json > len {
             return Err("Invalid graph bytes".into());
         }
         let mut plan_ms = 0.0;
@@ -1449,12 +1528,12 @@ pub fn run(
                 if sources.is_empty() || sources.len() > 64 {
                     return Err("Invalid shader count".into());
                 }
-                // Standard Metal needs only the device capabilities to record
+                // Standard OIDN needs only the device capabilities to record
                 // OIDN. Overlap recording and packet preparation with compilation.
                 // The ordered command loop cannot run a graph before compilation
                 // succeeds. Matrix mode still needs the actual subgroup sizes.
                 let metal = gpu.device.adapter_info().backend == wgpu::Backend::Metal;
-                let overlap = metal && !matrix;
+                let overlap = !matrix;
                 let mut sources = sources;
                 let mut reply = [0; STATS as usize];
                 if !overlap {
@@ -1471,6 +1550,7 @@ pub fn run(
                 // after creating this device. Older workers return all zeros.
                 reply[1] = 1; // Solid upload blocks, independent of the denoiser.
                 reply[2] = u8::from(!rt && metal);
+                reply[3] = 2; // Private RGBA8 atlas rectangle updates.
                 output.write_all(&reply)?;
                 output.flush()?;
                 if overlap {
@@ -1483,7 +1563,8 @@ pub fn run(
             let mut data = &data[json..];
             let expanded;
             if let Some(size) = graph.upload_bytes {
-                if size > MAX_BYTES - json || size < data.len() || size % 4 != 0 {
+                if size > limits.packet - header.len() - json || size < data.len() || size % 4 != 0
+                {
                     return Err("Invalid WaveFront upload size".into());
                 }
                 if size > data.len() {
@@ -1493,7 +1574,11 @@ pub fn run(
             }
             if let Some(offset) = graph.geometry {
                 let mut src = data.get(offset..).ok_or("Invalid geometry offset")?;
-                let updated = gpu.geometry(candidates::read_geometry(&mut src)?, &sessions);
+                let max_geometry = limits.geometry.min(src.len().saturating_sub(4));
+                let updated = gpu.geometry(
+                    candidates::read_geometry(&mut src, max_geometry)?,
+                    &sessions,
+                );
                 sessions.get_mut(&id).ok_or("Missing session")?.geometry = updated;
             }
             let session = sessions.get_mut(&id).ok_or("Missing session")?;
@@ -1532,9 +1617,77 @@ pub fn run(
     Ok(())
 }
 
+// Validate the full patch before writing any layer of a resident texture.
+fn atlas_patch<'a>(
+    data: &'a [u8],
+    offset: usize,
+    pages: &[[u32; 5]],
+    size: wgpu::Extent3d,
+) -> Result<Vec<(wgpu::Origin3d, wgpu::Extent3d, &'a [u8])>> {
+    if pages.is_empty() || pages.windows(2).any(|pair| pair[0][0] >= pair[1][0]) {
+        return Err("Invalid atlas page order".into());
+    }
+    let mut rest = data.get(offset..).ok_or("Missing atlas data")?;
+    let mut patches = Vec::with_capacity(pages.len());
+    for &[z, x, y, width, height] in pages {
+        if z >= size.depth_or_array_layers
+            || width == 0
+            || height == 0
+            || width > size.width.saturating_sub(x)
+            || height > size.height.saturating_sub(y)
+        {
+            return Err("Invalid atlas rectangle".into());
+        }
+        // Bounds above refer to an allocated RGBA8 device texture.
+        let bytes = (width * 4).next_multiple_of(256) as usize * height as usize;
+        let (pixels, tail) = rest.split_at_checked(bytes).ok_or("Missing atlas pixels")?;
+        rest = tail;
+        patches.push((
+            wgpu::Origin3d { x, y, z },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            pixels,
+        ));
+    }
+    Ok(patches)
+}
+
 #[cfg(test)]
 mod upload_tests {
-    use super::unpack_uploads;
+    use super::{atlas_patch, unpack_uploads};
+
+    #[test]
+    fn atlas_writes_only_complete_ordered_rectangles() {
+        let data = [0; 769];
+        let size = wgpu::Extent3d {
+            width: 128,
+            height: 64,
+            depth_or_array_layers: 3,
+        };
+        let a = [0, 8, 62, 120, 1];
+        let b = [2, 0, 63, 1, 1];
+        let parts = atlas_patch(&data, 1, &[a, b], size).unwrap();
+        assert_eq!(parts[0].2.len(), 512);
+        assert_eq!(parts[1].0.z, 2);
+        assert_eq!(parts[1].2.len(), 256);
+        for pages in [
+            &[][..],
+            &[a, a],
+            &[b, a],
+            &[[3, 0, 0, 1, 1]],
+            &[[0, 8, 62, 121, 1]],
+            &[[0, 0, 63, 1, 2]],
+            &[[0, 0, 0, 0, 1]],
+            &[[0, u32::MAX, 0, 1, 1]],
+        ] {
+            assert!(atlas_patch(&data, 0, pages, size).is_err());
+        }
+        assert!(atlas_patch(&data, 2, &[a, b], size).is_err());
+        assert!(atlas_patch(&data, usize::MAX, &[a], size).is_err());
+    }
 
     #[test]
     fn restores_literal_prefix_solid_block_and_literal_tail() {

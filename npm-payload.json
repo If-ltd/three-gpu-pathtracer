@@ -7,6 +7,7 @@
   "build/index.umd.cjs.map",
   "native/Cargo.lock",
   "native/Cargo.toml",
+  "native/src/budget.rs",
   "native/src/bvh.rs",
   "native/src/candidates.rs",
   "native/src/candidates.wgsl",

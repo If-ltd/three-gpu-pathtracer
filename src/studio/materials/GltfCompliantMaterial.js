@@ -100,8 +100,42 @@ export class GltfCompliantMaterial extends PathtracingMaterial {
 				// sheen
 				if ( NdotL > 0.0 && surf.sheen > 0.0 ) {
 
-					result += attenuation * surf.sheen * ${ sheenColorFunc }( ctx.V, ctx.L, ctx.H, surf );
-					attenuation *= mix( 1.0, ${ sheenAlbedoScalingFunc }( ctx.V, ctx.L, surf ), surf.sheen );
+                    var layer = surf;
+                    layer.sheenRoughness = abs(surf.sheenRoughness);
+                    var reflection = ${ sheenColorFunc }(ctx.V, ctx.L, ctx.H, layer);
+                    let throughput = ${ sheenAlbedoScalingFunc }(ctx.V, ctx.L, layer);
+                    if (surf.sheenRoughness < 0.0) {
+                        // Only inferred scan sheen uses the dyed-fiber model. Approximate
+                        // one pass through the dye by the square root of the two-pass
+                        // diffuse albedo. Light reflected at either interface is untinted.
+                        let r = (surf.ior - 1.0) / (surf.ior + 1.0);
+                        let transmission = 1.0 - r * r;
+                        // Ease the projected coverage of the dyed yarn bed to zero
+                        // at grazing angles and to full coverage at normal incidence.
+                        // Apply the same response to both paths to preserve reciprocity.
+                        let coverage = smoothstep(vec2f(0.0), vec2f(1.0), vec2f(NdotV, NdotL));
+                        let dyed = transmission * transmission * coverage.x * coverage.y;
+                        // Absorption removes energy. Keep the original layer attenuation
+                        // so absorbed light is not returned to the diffuse lobe.
+                        reflection *= mix(vec3f(1.0), sqrt(saturate(surf.color)), dyed);
+
+                        // Cylinders reflect about V.axis + L.axis = 0. Redistribute
+                        // the velvet lobe around the normal, retaining its polar
+                        // profile and the same attenuation of the layers below.
+                        let offset = (ctx.V.xy + ctx.L.xy) / layer.sheenRoughness;
+                        // The azimuthal mean of 1/(1 + r² cos²(phi)) is
+                        // 1/sqrt(1 + r²). Normalize each yarn family separately.
+                        let axial = sqrt(1.0 + dot(offset, offset)) / (vec2f(1.0) + offset * offset);
+                        // The broad slope axis is across the dominant thread.
+                        let along = mix(axial.x, axial.y, 0.5 + 0.5 * surf.anisotropy);
+                        // Crossing threads broaden the angular response. Smooth,
+                        // aligned filaments retain more of the cylindrical peak.
+                        let alignment = surf.anisotropy * surf.anisotropy;
+                        let fiberWeight = mix(layer.sheenRoughness, 1.0, alignment);
+                        reflection *= mix(1.0, along, fiberWeight);
+                    }
+                    result += attenuation * surf.sheen * reflection;
+                    attenuation *= mix(1.0, throughput, surf.sheen);
 
 				}
 

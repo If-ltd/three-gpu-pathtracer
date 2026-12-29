@@ -280,15 +280,22 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 							var opacity = ${ baseOpacityScalar };
 
 							// add support for vertex color opacity
-							if ( material.vertexColors == 1 ) {
+							// The fringe mask uses the spare homogeneous component of its UV
+							// transform. Roots and tips carry the two local clipping planes
+							// in the unused color slot. Only straddling rays see a contour.
+							let fringe = material.alphaMap != -1 && material.alphaMapTransform[2].z < 0.0;
+							if ( material.vertexColors == 1 || fringe ) {
 
 								let barycoord = triResult.barycoord;
 								let a = ${ fns.getColor }( ${ storage.attributes }[ i0 ] );
 								let b = ${ fns.getColor }( ${ storage.attributes }[ i1 ] );
 								let c = ${ fns.getColor }( ${ storage.attributes }[ i2 ] );
-								let col = barycoord.x * a + barycoord.y * b + barycoord.z * c;
-
-								opacity *= col.a;
+								if (fringe) {
+									if (dot(ray.direction, a.xyz) * dot(ray.direction, c.xyz) >= 0.0) { continue; }
+								} else {
+									let col = barycoord.x * a + barycoord.y * b + barycoord.z * c;
+									opacity *= col.a;
+								}
 
 							}
 
@@ -310,9 +317,11 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 							if ( material.alphaMap != - 1 ) {
 
 								let barycoord = triResult.barycoord;
-								let a = ${ fns.getUvFromChannel }( ${ storage.attributes }[ i0 ], material.alphaMap );
-								let b = ${ fns.getUvFromChannel }( ${ storage.attributes }[ i1 ], material.alphaMap );
-								let c = ${ fns.getUvFromChannel }( ${ storage.attributes }[ i2 ], material.alphaMap );
+								// The atlas blit has only UV0. Select UV1 here on the actual strip.
+								let channel = select(material.alphaMap, 1 << 23, fringe);
+								let a = ${ fns.getUvFromChannel }( ${ storage.attributes }[ i0 ], channel );
+								let b = ${ fns.getUvFromChannel }( ${ storage.attributes }[ i1 ], channel );
+								let c = ${ fns.getUvFromChannel }( ${ storage.attributes }[ i2 ], channel );
 								let uv = barycoord.x * a + barycoord.y * b + barycoord.z * c;
 								let uvPrime = material.alphaMapTransform * vec3f( uv, 1 );
 

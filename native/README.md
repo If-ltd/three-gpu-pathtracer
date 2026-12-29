@@ -10,7 +10,12 @@ Software uses the Studio BVH and compact triangle buffers. Ray Query uses
 non-opaque geometry and replaces just the two BVH walks. Every candidate passes
 through the same Studio local triangle, side, opacity and shadow tests.
 
-Resident commands have a little-endian u32 operation and nonzero session ID.
+Resident commands have a little-endian u32 operation and session ID.
+Budget (4, ID 0) reads the selected adapter before the first open or between
+sessions. Four little-endian u64 values describe the storage binding limit,
+estimated working set headroom (zero if unknown), geometry payload budget and
+packet budget, in bytes. An all-zero reply means no usable device. The packet
+limit applies to expanded uploads too. Other operations use nonzero IDs.
 Open (1) sends a scene and returns the backend byte. Step (2) sends a batch
 and receives a frame. Close (3) returns one zero byte and frees session state.
 Two independent sessions can interleave batches. They share a device, compiled

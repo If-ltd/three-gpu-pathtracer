@@ -2,6 +2,7 @@ use std::io::{self, Read, Write};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 use wgpu::{AccelerationStructureFlags, AccelerationStructureUpdateMode, BufferUsages};
 
+mod budget;
 mod bvh;
 mod candidates;
 mod selection;

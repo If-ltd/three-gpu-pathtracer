@@ -35,7 +35,9 @@ export function packTraversalScene( data, validateOnly = false ) {
 
 	}
 	walk( 0, null );
-	if ( count === 0 || count > 2000000 ) return null;
+	if ( count === 0 ) return null;
+	// Geometry is indexed by a u32 count and carried in a byte-addressed graph.
+	if ( 4 + count * 48 > 0xffffffff ) throw new RangeError( 'Geometry exceeds the resident wire format' );
 	if ( validateOnly ) return true;
 	const packet = new Uint32Array( 1 + 12 * count );
 	packet[ 0 ] = count;
@@ -80,7 +82,7 @@ export function packTraversalScene( data, validateOnly = false ) {
 const texelSizes = { r8unorm: 1, rg8unorm: 2, rgba8unorm: 4, 'rgba8unorm-srgb': 4,
 	r16float: 2, rg16float: 4, rgba16float: 8, r32float: 4, rg32float: 8, rgba32float: 16, r32uint: 4 };
 
-function textureUpload( device, texture ) {
+function textureUpload( device, texture, pages ) {
 
 	const bytes = texelSizes[ texture.format ];
 	if ( ! bytes ) throw new Error( 'Unsupported WaveFront texture ' + texture.format );
@@ -91,9 +93,14 @@ function textureUpload( device, texture ) {
 		const width = Math.max( 1, texture.width >> mipLevel );
 		const height = Math.max( 1, texture.height >> mipLevel );
 		const layers = Math.max( 1, texture.depthOrArrayLayers >> ( texture.dimension === '3d' ? mipLevel : 0 ) );
-		const bytesPerRow = Math.ceil( width * bytes / 256 ) * 256;
-		levels.push( { mipLevel, width, height, layers, bytesPerRow, offset: size } );
-		size += bytesPerRow * height * layers;
+		for ( const [ z, x, y, w, h ] of pages ?? [ [ 0, 0, 0, width, height ] ] ) {
+
+			const count = pages ? 1 : layers;
+			const bytesPerRow = Math.ceil( w * bytes / 256 ) * 256;
+			levels.push( { mipLevel, width: w, height: h, layers: count, bytesPerRow, offset: size, origin: { x, y, z } } );
+			size += bytesPerRow * h * count;
+
+		}
 
 	}
 
@@ -133,9 +140,9 @@ async function copyTextures( uploads, packet, start ) {
 			item.buffer = buffer;
 			for ( const { data, src } of item.copies ) {
 
-				for ( const { mipLevel, width, height, layers, bytesPerRow, offset } of data.levels ) {
+				for ( const { mipLevel, width, height, layers, bytesPerRow, offset, origin } of data.levels ) {
 
-					encoder.copyTextureToBuffer( { texture: data.texture, mipLevel },
+					encoder.copyTextureToBuffer( { texture: data.texture, mipLevel, origin },
 						{ buffer, bytesPerRow, offset: src + offset, rowsPerImage: height }, [ width, height, layers ] );
 
 				}
@@ -164,7 +171,7 @@ async function copyTextures( uploads, packet, start ) {
 // Keep the preview cadence independent of the larger continuation pool.
 const PREVIEW_PATHS = 65536;
 
-function record( tracer, cache, query, scene, lightingAt, growAfterPreview ) {
+function record( tracer, cache, query, scene, lightingAt, growAfterPreview, patchAtlas ) {
 
 	const backend = tracer.renderer.backend;
 	const resources = [], programs = [], commands = [], stages = [], uploads = [], labels = [];
@@ -231,12 +238,35 @@ function record( tracer, cache, query, scene, lightingAt, growAfterPreview ) {
 			const { format, width, height, depthOrArrayLayers: layers, mipLevelCount: levels, dimension } = gpu;
 			const storage = b.store === true;
 			const previous = cache.get( gpu );
-			const revision = t === scene.textureAtlas.texture ? scene.textureAtlas.hashes : t.version;
+			const isAtlas = t === scene.textureAtlas.texture;
+			const atlas = isAtlas && patchAtlas && layers > 1 && levels === 1 && format === 'rgba8unorm';
+			const revision = isAtlas ? scene.textureAtlas.hashes : t.version;
 			const reuse = ! storage && previous && previous.revision === revision ? previous.id : null;
-			const id = add( { kind: 'texture', format, width, height, layers, levels, dimension,
+			const versions = atlas ? scene.textureAtlas.pageVersions : null;
+			// Compare with the last acknowledged graph. Several edits may have
+			// landed since it was submitted, including edits to different pages.
+			if ( versions && previous?.versions && reuse === null ) {
+
+				const pages = [];
+				for ( let i = 0; i < layers; i ++ ) {
+
+					const now = versions[ i ];
+					const before = previous.versions[ i ];
+					if ( now === before ) continue;
+					// A cancelled frame may have skipped a revision of this same page.
+					const rect = now.previous === before.id && now.rect ? now.rect : [ 0, 0, width, height ];
+					pages.push( [ i, ...rect ] );
+
+				}
+				const id = add( { kind: 'atlas', reuse: previous.id, pages }, t, textureUpload( backend.device, gpu, pages ) );
+				nextCache.set( gpu, { id, revision, versions } );
+				return id;
+
+			}
+			const id = add( { kind: 'texture', format, width, height, layers, levels, dimension, atlas,
 				array: t.isArrayTexture === true || t.isDataArrayTexture === true || ( dimension === '2d' && layers > 1 ), storage, reuse }, t,
 				storage || reuse !== null ? null : textureUpload( backend.device, gpu ) );
-			if ( ! storage ) nextCache.set( gpu, { id, revision } );
+			if ( ! storage ) nextCache.set( gpu, { id, revision, versions } );
 			return id;
 
 		}
@@ -248,12 +278,11 @@ function record( tracer, cache, query, scene, lightingAt, growAfterPreview ) {
 	const compute = backend.compute;
 	const pipelines = tracer.renderer._pipelines;
 	const getForCompute = pipelines.getForCompute;
-	const metal = backend.device.adapterInfo?.vendor === 'apple';
 	let loopStart = - 1;
 	backend.compute = ( group, node, bindings, pipeline, size ) => {
 
 		if ( node === tracer.logicKernel.kernel ) loopStart = commands.length;
-		const code = metal ? pipeline.computeShader : pipeline.computeProgram.code;
+		const code = pipeline.computeShader;
 		let program = programs.indexOf( code );
 		if ( program < 0 ) {
 
@@ -270,18 +299,14 @@ function record( tracer, cache, query, scene, lightingAt, growAfterPreview ) {
 	};
 	try {
 
-		if ( metal ) {
+		// Only during synchronous recording. Keep Three's node disposal
+		// registration without compiling a second set of WebGPU pipelines.
+		pipelines.getForCompute = node => {
 
-			// Only during synchronous recording. Keep Three's node disposal
-			// registration, without inserting a dummy GPU pipeline in its cache.
-			pipelines.getForCompute = node => {
+			pipelines.get( node );
+			return tracer.renderer._nodes.getForCompute( node );
 
-				pipelines.get( node );
-				return tracer.renderer._nodes.getForCompute( node );
-
-			};
-
-		}
+		};
 		if ( lightingAt && tracer.adaptiveSampling && ! query ) tracer.frameBudget = Math.min( budget, PREVIEW_PATHS );
 		tracer.rayCount = 0;
 		const task = tracer.createRenderTask();
@@ -324,7 +349,7 @@ function record( tracer, cache, query, scene, lightingAt, growAfterPreview ) {
 
 		tracer.frameBudget = budget;
 		backend.compute = compute;
-		if ( metal ) pipelines.getForCompute = getForCompute;
+		pipelines.getForCompute = getForCompute;
 
 	}
 	const graph = { resources, programs, labels, commands, stages, counters: ids.get( tracer.sampleCountersStorage ),
@@ -388,6 +413,7 @@ async function encode( plan, target, present, geometry, compact ) {
 	if ( pack ) plan.graph.uploadBytes = size;
 	const json = plan ? new TextEncoder().encode( JSON.stringify( plan.graph ) ) : new Uint8Array();
 	const jsonSize = pack ? Math.ceil( json.length / 4 ) * 4 : json.length;
+	if ( 16 + jsonSize + size > 0xffffffff ) throw new RangeError( 'WaveFront graph exceeds the resident wire format' );
 	const packet = new Uint8Array( 16 + jsonSize + size );
 	new Uint32Array( packet.buffer, 0, 4 ).set( [ packet.length - 16, jsonSize, target, Number( present ) ] );
 	packet.set( json, 16 );
@@ -441,6 +467,7 @@ export class NativeTraversal {
 		this.programs = [];
 		this.metalMatrix = false;
 		this.compactUploads = false;
+		this.patchAtlas = false;
 		this.growAfterPreview = false;
 		this.geometryDirty = false;
 		this.cache = new Map();
@@ -480,6 +507,7 @@ export class NativeTraversal {
 		this.metalMatrix = result.value[ 0 ] === 1;
 		this.compactUploads = result.value[ 1 ] === 1;
 		this.growAfterPreview = result.value[ 2 ] === 1;
+		this.patchAtlas = result.value[ 3 ] === 2;
 
 	}
 
@@ -538,7 +566,7 @@ export class NativeTraversal {
 		const generation = tracer._adaptiveGeneration;
 		const timing = this.timing;
 		const started = performance.now();
-		const plan = this.limit === tracer.maxSamples ? null : record( tracer, this.cache, this.worker.backend === 'ray-query', this.scene, lightingAt, this.growAfterPreview );
+		const plan = this.limit === tracer.maxSamples ? null : record( tracer, this.cache, this.worker.backend === 'ray-query', this.scene, lightingAt, this.growAfterPreview, this.patchAtlas );
 		// A paused denoiser can consume the already uploaded final planes.
 		if ( ! plan && target > 0 && ( this.counts.convergedMin ?? this.counts.min ) >= target ) return true;
 		const programs = plan?.graph.programs;

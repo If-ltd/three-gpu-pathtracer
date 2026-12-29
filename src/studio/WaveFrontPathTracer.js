@@ -136,7 +136,7 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 
 		if ( this._compilePromiseList ) {
 
-			if ( this.nativeTraversal && ! this.motionPass && this.renderer.backend.device.adapterInfo?.vendor === 'apple' ) {
+			if ( this.nativeTraversal && ! this.motionPass ) {
 
 				// Build WGSL only. Native recording updates bindings and dispatch
 				// sizes through Three, but only wgpu executes these compute nodes.
@@ -202,7 +202,7 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 		const failed = results.find( result => result.status === 'rejected' );
 		if ( failed ) throw failed.reason;
 
-		if ( this.nativeTraversal && ! this.motionPass && this.renderer.backend.device.adapterInfo?.vendor === 'apple' ) {
+		if ( this.nativeTraversal && ! this.motionPass ) {
 
 			const programs = results.map( result => result.value.computeShader );
 			this.nativeTraversal.precompile( [ ...new Set( programs ) ] );

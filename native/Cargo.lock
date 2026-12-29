@@ -741,6 +741,8 @@ dependencies = [
 name = "three-ray-query"
 version = "0.1.0"
 dependencies = [
+ "ash",
+ "objc2-metal",
  "pollster",
  "serde",
  "serde_json",

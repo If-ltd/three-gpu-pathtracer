@@ -10,6 +10,7 @@
         var local = shape;
         transformRay(&local, object);
         if (bvh_baseOpacity != 0.0 && intersectRange(local, triangle, 1u, result)) {
+            rayQueryConfirmIntersection(&query);
             transformResult(result, object);
             if (bvh_isShadowRay) { return true; }
         }

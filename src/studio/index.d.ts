@@ -148,8 +148,17 @@ export interface SampleCounts {
 
 }
 
+export interface PrintUpdate {
+	readonly texture: Texture;
+	readonly x: number;
+	readonly y: number;
+	readonly width: number;
+	readonly height: number;
+}
+
 export interface AtlasTexture {
 
+	updatePrints( renderer: WebGPURenderer, updates: PrintUpdate[] ): void;
 	readonly texture: Texture;
 	readonly width: number;
 	readonly height: number;

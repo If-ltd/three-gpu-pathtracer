@@ -9,11 +9,10 @@ pub fn run(backend: &str) -> Result<()> {
     let mut output = io::stdout().lock();
     let resident = std::env::args().nth(2).as_deref() == Some("--resident");
     let first = if resident {
-        wavefront::first_open(&mut input)?
+        Some(wavefront::command(&mut input)?)
     } else {
-        0
+        None
     };
-    let vertices = read_geometry(&mut input)?;
     #[cfg(target_os = "macos")]
     let instance = {
         // Both software traversal and Ray Query must use the same Metal adapter.
@@ -29,7 +28,11 @@ pub fn run(backend: &str) -> Result<()> {
     })) {
         Ok(adapter) if adapter.get_info().device_type != wgpu::DeviceType::Cpu => adapter,
         Ok(_) | Err(wgpu::RequestAdapterError::NotFound { .. }) => {
-            output.write_all(&[0])?;
+            if first == Some((wavefront::BUDGET, 0)) {
+                output.write_all(&[0; 32])?;
+            } else {
+                output.write_all(&[0])?;
+            }
             return Ok(());
         }
         Err(e) => return Err(e.into()),
@@ -42,6 +45,18 @@ pub fn run(backend: &str) -> Result<()> {
         &info.name,
         cfg!(windows),
     )?;
+    let first = match first {
+        Some(cmd) => wavefront::first_open(
+            cmd,
+            &adapter,
+            selection != Selection::Bvh,
+            &mut input,
+            &mut output,
+        )?,
+        None => 0,
+    };
+    let limits = budget::Budget::read(&adapter, selection != Selection::Bvh);
+    let vertices = read_geometry(&mut input, limits.geometry)?;
     let rt = match selection {
         Selection::Bvh => false,
         Selection::Query => true,
@@ -275,11 +290,11 @@ fn probe_rays(vertices: &[u8]) -> Vec<u8> {
     batch
 }
 
-pub(super) fn read_geometry(input: &mut impl Read) -> Result<Vec<u8>> {
+pub(super) fn read_geometry(input: &mut impl Read, limit: usize) -> Result<Vec<u8>> {
     let mut header = [0; 4];
     input.read_exact(&mut header)?;
     let count = u32::from_le_bytes(header) as usize;
-    if !(1..=2_000_000).contains(&count) {
+    if count == 0 || count > limit / (3 * STRIDE) {
         return Err("Invalid triangle count".into());
     }
     let mut vertices = vec![0; count * 3 * STRIDE];
@@ -290,4 +305,16 @@ pub(super) fn read_geometry(input: &mut impl Read) -> Result<Vec<u8>> {
         }
     }
     Ok(vertices)
+}
+
+#[test]
+fn geometry_respects_negotiated_byte_limit_before_reading_vertices() {
+    let mut one = vec![0; 52];
+    one[0] = 1;
+    assert_eq!(read_geometry(&mut one.as_slice(), 48).unwrap().len(), 48);
+    assert!(read_geometry(&mut one.as_slice(), 47).is_err());
+    let count = 2_000_001_u32;
+    let requires_data =
+        read_geometry(&mut count.to_le_bytes().as_slice(), count as usize * 48).unwrap_err();
+    assert!(requires_data.is::<std::io::Error>());
 }
