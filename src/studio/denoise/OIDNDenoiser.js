@@ -325,6 +325,13 @@ export class OIDNDenoiser {
 
 	}
 
+	// The native tracer can run concurrently with guided model setup.
+	preload() {
+
+		return this._initUNet( true );
+
+	}
+
 	// loads each model once, with concurrent calls sharing the same promise
 	_initUNet( aux ) {
 

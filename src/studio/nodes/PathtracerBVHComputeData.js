@@ -1,3 +1,4 @@
+import { wideRaycast, refitWideNodes } from './WideBVH.js';
 import { pipelineWgslTagFn } from 'three-mesh-bvh/webgpu';
 import { BackSide, FrontSide, DoubleSide, BufferAttribute, BufferGeometry, StorageBufferAttribute, StructTypeNode, Vector4, SkinnedMesh, RepeatWrapping, ClampToEdgeWrapping, MirroredRepeatWrapping, NearestFilter } from 'three/webgpu';
 import { BVHComputeData, intersectRayTriangle, bvhNodeBoundsStruct, bvhNodeStruct, rayStruct, wgslTagFn } from 'three-mesh-bvh/webgpu';
@@ -40,7 +41,7 @@ const intersectionResultStruct = new StructTypeNode( {
 // Pathtracer-specific version of the BVHComputeData tht includes material mapping, property structs
 export class PathtracerBVHComputeData extends BVHComputeData {
 
-	constructor( bvh, options = {} ) {
+	constructor( bvh, { specializeMaterials = false, ...options } = {} ) {
 
 		// TODO: once supported we should use the appropriately-sized member sizes
 		super( bvh, {
@@ -53,6 +54,7 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 			},
 			...options,
 		} );
+		this.specializeMaterials = specializeMaterials;
 
 		this.structs.transform = transformStruct;
 		this.structs.material = materialStruct;
@@ -192,7 +194,8 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 
 		// getSurfaceRecord shares the same sampleTexel, so the surface shading and
 		// the transparency raycast resolve to one textureInfo binding per pipeline
-		fns.getSurfaceRecord = getSurfaceRecordFunc( sampleTexel, fns.getUvFromChannel, fns.getColor );
+		fns.getSurfaceRecord = getSurfaceRecordFunc( sampleTexel, fns.getUvFromChannel, fns.getColor, this.hasLayeredMaterials );
+		const testOpacity = String( this.hasAlphaMaterials );
 
 		// raycast first hit, bounded by the ray's "maxDist" - 0 means unbounded
 		const currentMaterialIndex = uint().toVar( 'bvh_materialIndex' );
@@ -217,13 +220,6 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 			intersectsBoundsFn: pipelineWgslTagFn(108)`
 				fn rayIntersectsBounds( ray: ${ rayStruct }, bounds: ${ bvhNodeBoundsStruct }, result: ptr<function, ${ intersectionResultStruct }> ) -> u32 {
 
-					// early-out if our object is completely transparent
-					if ( ${ baseOpacityScalar } == 0.0 ) {
-
-						return 0u;
-
-					}
-
 					let boundsMin = vec3( bounds.min[0], bounds.min[1], bounds.min[2] );
 					let boundsMax = vec3( bounds.max[0], bounds.max[1], bounds.max[2] );
 
@@ -238,23 +234,12 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 					let t1 = min( min( tMaxHit.x, tMaxHit.y ), tMaxHit.z );
 
 					let dist = max( t0, 0.0 );
-					if ( t1 < dist ) {
-
-						return 0u;
-
-					} else if ( ray.maxDist > 0.0 && dist * ${ scratchRayScalar } >= ray.maxDist ) {
-
-						return 0u;
-
-					} else if ( result.didHit && dist * ${ scratchRayScalar } >= result.dist ) {
-
-						return 0u;
-
-					} else {
-
-						return 1u;
-
-					}
+					let worldDist = dist * ${ scratchRayScalar };
+					// Evaluate both children without divergent early returns.
+					let reject = ( ${ baseOpacityScalar } == 0.0 ) | ( t1 < dist )
+						| ( ( ray.maxDist > 0.0 ) & ( worldDist >= ray.maxDist ) )
+						| ( result.didHit & ( worldDist >= result.dist ) );
+					return select( 1u, 0u, reject );
 
 				}
 
@@ -265,119 +250,128 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 					var didHit = false;
 					for ( var ti = offset; ti < offset + count; ti = ti + 1u ) {
 
-						let triangle = ${ storage.traceTriangles }[ ti ];
-						let i0 = triangle.i0;
-						let i1 = triangle.i1;
-						let i2 = triangle.i2;
+						let triangle = &${ storage.traceTriangles }[ ti ];
 						let a = triangle.a;
 						let b = triangle.b;
 						let c = triangle.c;
 
 						var triResult = ${ intersectRayTriangle }( ray, a, b, c, 0.0 );
+						if ( ! triResult.didHit ) { continue; }
+
 						triResult.dist *= ${ scratchRayScalar };
-						if ( triResult.didHit && ( ray.maxDist <= 0.0 || triResult.dist < ray.maxDist ) && ( ! result.didHit || triResult.dist < result.dist ) ) {
+						if ( ray.maxDist > 0.0 && triResult.dist >= ray.maxDist ) { continue; }
+						if ( result.didHit && triResult.dist >= result.dist ) { continue; }
 
-							let material = ${ storage.materials }[ ${ currentMaterialIndex } ];
+						let i0 = triangle.i0;
+						let i1 = triangle.i1;
+						let i2 = triangle.i2;
+						let material = &${ storage.materials }[ ${ currentMaterialIndex } ];
 
-							// TODO: if material is a transmissive volume we may need to assume double-sidedness
-							// shadow rays hit both sides
-							if ( ! ${ isShadowRay } && material.side != 0 && triResult.side != material.side ) {
+						// TODO: if material is a transmissive volume we may need to assume double-sidedness
+						// shadow rays hit both sides
+						if ( ! ${ isShadowRay } && material.side != 0 && triResult.side != material.side ) {
 
-								continue;
+							continue;
 
-							}
+						}
 
-							if ( material.transparent != 0 || material.alphaTest > 0.0 ) {
+						if ( ${ testOpacity } && ( material.transparent != 0 || material.alphaTest > 0.0 ) ) {
 
-								var opacity = ${ baseOpacityScalar };
+							var opacity = ${ baseOpacityScalar };
 
-								// add support for vertex color opacity
-								if ( material.vertexColors == 1 ) {
+							// add support for vertex color opacity
+							// The fringe mask uses the spare homogeneous component of its UV
+							// transform. Roots and tips carry the two local clipping planes
+							// in the unused color slot. Only straddling rays see a contour.
+							let fringe = material.alphaMap != -1 && material.alphaMapTransform[2].z < 0.0;
+							if ( material.vertexColors == 1 || fringe ) {
 
-									let barycoord = triResult.barycoord;
-									let a = ${ fns.getColor }( ${ storage.attributes }[ i0 ] );
-									let b = ${ fns.getColor }( ${ storage.attributes }[ i1 ] );
-									let c = ${ fns.getColor }( ${ storage.attributes }[ i2 ] );
+								let barycoord = triResult.barycoord;
+								let a = ${ fns.getColor }( ${ storage.attributes }[ i0 ] );
+								let b = ${ fns.getColor }( ${ storage.attributes }[ i1 ] );
+								let c = ${ fns.getColor }( ${ storage.attributes }[ i2 ] );
+								if (fringe) {
+									if (dot(ray.direction, a.xyz) * dot(ray.direction, c.xyz) >= 0.0) { continue; }
+								} else {
 									let col = barycoord.x * a + barycoord.y * b + barycoord.z * c;
-
 									opacity *= col.a;
-
-								}
-
-								// account for alpha component of albedo map
-								if ( material.map != - 1 ) {
-
-									let barycoord = triResult.barycoord;
-									let a = ${ fns.getUvFromChannel }( ${ storage.attributes }[ i0 ], material.map );
-									let b = ${ fns.getUvFromChannel }( ${ storage.attributes }[ i1 ], material.map );
-									let c = ${ fns.getUvFromChannel }( ${ storage.attributes }[ i2 ], material.map );
-									let uv = barycoord.x * a + barycoord.y * b + barycoord.z * c;
-									let uvPrime = material.mapTransform * vec3f( uv, 1 );
-
-									opacity *= ${ sampleTexel }( uvPrime.xy, material.map, 0 ).a;
-
-								}
-
-								// account for green component of alpha map
-								if ( material.alphaMap != - 1 ) {
-
-									let barycoord = triResult.barycoord;
-									let a = ${ fns.getUvFromChannel }( ${ storage.attributes }[ i0 ], material.alphaMap );
-									let b = ${ fns.getUvFromChannel }( ${ storage.attributes }[ i1 ], material.alphaMap );
-									let c = ${ fns.getUvFromChannel }( ${ storage.attributes }[ i2 ], material.alphaMap );
-									let uv = barycoord.x * a + barycoord.y * b + barycoord.z * c;
-									let uvPrime = material.alphaMapTransform * vec3f( uv, 1 );
-
-									opacity *= ${ sampleTexel }( uvPrime.xy, material.alphaMap, 0 ).g;
-
-								}
-
-								// Opacity is resolved at surface processing but skip full transparent hits here.
-								if ( material.transparent != 0 && opacity <= 0.0 ) {
-
-									continue;
-
-								}
-
-								if ( opacity < material.alphaTest ) {
-
-									continue;
-
 								}
 
 							}
 
-							// shadow rays pass the objects not visible to them, but a bsdf ray would hit this face
-							if ( ${ skipShadowObject } ) {
+							// account for alpha component of albedo map
+							if ( material.map != - 1 ) {
 
-								if ( material.side == 0 || triResult.side == material.side ) {
+								let barycoord = triResult.barycoord;
+								let a = ${ fns.getUvFromChannel }( ${ storage.attributes }[ i0 ], material.map );
+								let b = ${ fns.getUvFromChannel }( ${ storage.attributes }[ i1 ], material.map );
+								let c = ${ fns.getUvFromChannel }( ${ storage.attributes }[ i2 ], material.map );
+								let uv = barycoord.x * a + barycoord.y * b + barycoord.z * c;
+								let uvPrime = material.mapTransform * vec3f( uv, 1 );
 
-									result.forwardBlocked = true;
+								opacity *= ${ sampleTexel }( uvPrime.xy, material.map, 0 ).a;
 
-								}
+							}
+
+							// account for green component of alpha map
+							if ( material.alphaMap != - 1 ) {
+
+								let barycoord = triResult.barycoord;
+								// The atlas blit has only UV0. Select UV1 here on the actual strip.
+								let channel = select(material.alphaMap, 1 << 23, fringe);
+								let a = ${ fns.getUvFromChannel }( ${ storage.attributes }[ i0 ], channel );
+								let b = ${ fns.getUvFromChannel }( ${ storage.attributes }[ i1 ], channel );
+								let c = ${ fns.getUvFromChannel }( ${ storage.attributes }[ i2 ], channel );
+								let uv = barycoord.x * a + barycoord.y * b + barycoord.z * c;
+								let uvPrime = material.alphaMapTransform * vec3f( uv, 1 );
+
+								opacity *= ${ sampleTexel }( uvPrime.xy, material.alphaMap, 0 ).g;
+
+							}
+
+							// Opacity is resolved at surface processing but skip full transparent hits here.
+							if ( material.transparent != 0 && opacity <= 0.0 ) {
 
 								continue;
 
 							}
 
-							result.didHit = true;
-							result.dist = triResult.dist;
-							result.normal = triResult.normal;
-							result.side = triResult.side;
-							result.barycoord = triResult.barycoord;
-							result.indices = vec4u( i0, i1, i2, ti );
+							if ( opacity < material.alphaTest ) {
 
-							didHit = true;
-							// Alpha/visibility filtering has accepted an actual blocker.
-							// No nearest distance or forward-block flag is needed once occluded.
-							if ( ${ isShadowRay } ) {
-
-								return true;
+								continue;
 
 							}
 
 						}
 
+						// shadow rays pass the objects not visible to them, but a bsdf ray would hit this face
+						if ( ${ skipShadowObject } ) {
+
+							if ( material.side == 0 || triResult.side == material.side ) {
+
+								result.forwardBlocked = true;
+
+							}
+
+							continue;
+
+						}
+
+						result.didHit = true;
+						result.dist = triResult.dist;
+						result.normal = triResult.normal;
+						result.side = triResult.side;
+						result.barycoord = triResult.barycoord;
+						result.indices = vec4u( i0, i1, i2, ti );
+
+						didHit = true;
+						// Alpha/visibility filtering has accepted an actual blocker.
+						// No nearest distance or forward-block flag is needed once occluded.
+						if ( ${ isShadowRay } ) {
+
+							return true;
+
+						}
 					}
 
 					return didHit;
@@ -395,11 +389,11 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 					ray.direction /= len;
 					${ scratchRayScalar } = 1.0 / len;
 
-					let object = ${ storage.transforms }[ objectIndex ];
+					let object = &${ storage.transforms }[ objectIndex ];
 					${ currentMaterialIndex } = object.materialIndex;
 
-					let material = ${ storage.materials }[ object.materialIndex ];
-					if ( material.transparent == 1 ) {
+					let material = &${ storage.materials }[ object.materialIndex ];
+					if ( ${ testOpacity } && material.transparent == 1 ) {
 
 						${ baseOpacityScalar } = material.opacity * object.color.a;
 
@@ -432,7 +426,11 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 			`,
 		};
 
-		fns.raycastFirstHit = this.getShapecastFn( {
+		const cast = options => 'wideNodes' in storage
+			? wideRaycast( storage, scratchRayScalar, baseOpacityScalar, options )
+			: this.getShapecastFn( options );
+
+		fns.raycastFirstHit = cast( {
 			...raycastOptions,
 			name: 'raycastFirstHit',
 			prefixFn: pipelineWgslTagFn(113)`
@@ -444,7 +442,7 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 			`,
 		} );
 
-		fns.raycastShadow = this.getShapecastFn( {
+		fns.raycastShadow = cast( {
 			...raycastOptions,
 			name: 'raycastShadow',
 			terminateOnHit: true,
@@ -482,6 +480,13 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 
 		this.bvhMap.clear();
 		this.useTransparencyRaycastFn();
+
+	}
+
+	updateTransforms() {
+
+		super.updateTransforms();
+		if ( 'wideNodes' in this.storage ) refitWideNodes( this );
 
 	}
 
@@ -589,6 +594,20 @@ export class PathtracerBVHComputeData extends BVHComputeData {
 
 		// save the textures
 		this.textures = textures;
+
+		// Transmission is handled by the BSDF. Only cutouts and alpha blending
+		// require divergent opacity sampling during intersection.
+		const alpha = materials.some( m => m.transparent || m.alphaTest > 0 );
+		const layered = ! this.specializeMaterials || materials.some( m =>
+			m.clearcoat || m.clearcoatMap || m.clearcoatNormalMap || m.clearcoatRoughnessMap ||
+			m.sheen || m.sheenColorMap || m.sheenRoughnessMap ||
+			m.iridescence || m.iridescenceMap || m.iridescenceThicknessMap ||
+			m.anisotropy || m.anisotropyMap
+		);
+		const changed = alpha !== this.hasAlphaMaterials || layered !== this.hasLayeredMaterials;
+		this.hasAlphaMaterials = alpha;
+		this.hasLayeredMaterials = layered;
+		return changed;
 
 	}
 

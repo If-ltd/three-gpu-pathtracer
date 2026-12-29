@@ -37,6 +37,8 @@ export class ComputeKernel {
 
 	defineUniformAccessors( parameters ) {
 
+		this.uniformNodes = parameters;
+
 		for ( const key in parameters ) {
 
 			if ( key in this ) {

@@ -1,5 +1,11 @@
-import { Camera, Scene, Texture, ExternalTexture } from 'three';
+import { Material, Camera, Scene, Texture, ExternalTexture } from 'three';
 import { WebGPURenderer } from 'three/webgpu';
+
+interface TraversalWorker {
+	backend: 'bvh' | 'ray-query';
+	render( packet: Uint8Array ): Promise<Uint8Array>;
+	close(): void;
+}
 
 // three.js type augmentation
 
@@ -105,6 +111,7 @@ export interface OIDNDenoiserOptions {
 export class OIDNDenoiser {
 
 	constructor( options: OIDNDenoiserOptions );
+	preload(): Promise<unknown>;
 
 	initUNetFromURL: Function;
 	auxWeightsUrl: string;
@@ -141,8 +148,17 @@ export interface SampleCounts {
 
 }
 
+export interface PrintUpdate {
+	readonly texture: Texture;
+	readonly x: number;
+	readonly y: number;
+	readonly width: number;
+	readonly height: number;
+}
+
 export interface AtlasTexture {
 
+	updatePrints( renderer: WebGPURenderer, updates: PrintUpdate[] ): void;
 	readonly texture: Texture;
 	readonly width: number;
 	readonly height: number;
@@ -168,6 +184,13 @@ export class WebGPUPathTracer {
 	/** Moda pinned patch: combine steady-state wavefront dispatches into one submission. */
 	batchDispatches: boolean;
 	maxTransparentBounces: number;
+	motionPass: { width: number; height: number; count: number; trace( queue: GPUBuffer, hits: GPUBuffer, slots: number ): void } | null;
+	createMotionSurface(): {
+		device: GPUDevice; triangles: Uint32Array; attributes: Float32Array; transforms: Uint32Array;
+		materials: Material[]; stride: number; normal: number; uv: number;
+		selection( width: number, height: number ): GPUBuffer;
+		texture( target: Texture ): GPUTexture;
+	};
 	maxSamples: number;
 	transmissiveBackground: TransmissiveBackgroundMode;
 	filterGlossyFactor: number;
@@ -212,8 +235,28 @@ export class WebGPUPathTracer {
 
 	reset(): void;
 	prepareAsync(): Promise<void>;
-	setNativeScene( scene: Scene, camera: Camera ): void;
-	presentNativeFrame( frame: Texture, present: boolean ): void;
+	connectTraversal( host: { open( scene: Uint8Array ): Promise<TraversalWorker | null> }, reservation?: TraversalWorker | null ): Promise<'bvh' | 'ray-query' | null>;
+	readonly camera: Camera;
+	readonly nativeTiming?: {
+		api: 'metal' | 'vulkan' | 'other';
+		packetMs: number;
+		warmupWaitMs: number;
+		roundTripMs: number;
+		planMs: number;
+		stepMs: number;
+		batches: number;
+		previewFilterMs: number;
+		finalFilterMs: number;
+		frameUploadMs: number;
+		lightingBytes: number;
+		expandMs: number;
+	};
+	readonly nativeDenoiseMs?: number;
+	takeNativePixels(): { base: Float32Array; irradiance: Float32Array; packed: { base: Uint16Array; irradiance: Uint16Array } } | null | undefined;
+	prepareNativeOidn( guides: readonly [ Texture, Texture ] | Promise<readonly [ Texture, Texture ]>,
+		createNetwork: ( device: GPUDevice, registerSpatial: ( code: string, blocks: number, lanes: number, matrixGroups?: number, tileScale?: number, tileRows?: number ) => void, metalMatrix: boolean ) => Promise<{ dispose(): void }>,
+		preview: boolean, samples: number ): Promise<void>;
+	renderSampleAsync( options?: { present?: boolean; target?: number; lightingAt?: number; motionLighting?: boolean } ): Promise<void | false | { base: Uint16Array; irradiance: Uint16Array }>;
 	renderSample( options?: { present?: boolean } ): void;
 	renderDebugBounds( options?: DebugBoundsOptions ): void;
 	renderTextureAtlas( layer?: number ): void;

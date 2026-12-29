@@ -30,7 +30,7 @@ export class MaterialQueueKernel extends ComputeKernel {
                 let materials = &${proxy('bvhData.value.storage.materials', params)};
                 var group = 0u;
                 if (objectIndex >= 0) {
-                    let material = materials[transforms[u32(objectIndex)].materialIndex];
+                    let material = &materials[transforms[u32(objectIndex)].materialIndex];
                     group = 3u;
                     if (material.transmission > 0.0) { group = 1u; }
                     else if (material.metalness > 0.0) { group = 2u; }

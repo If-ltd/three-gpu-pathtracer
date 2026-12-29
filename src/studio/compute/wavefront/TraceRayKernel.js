@@ -49,7 +49,6 @@ export class TraceRayKernel extends ComputeKernel {
 
 					rayIntersectionsStorage[ index ].barycoord = hitResult.barycoord;
 					rayIntersectionsStorage[ index ].objectIndex = i32( hitResult.objectIndex );
-					rayIntersectionsStorage[ index ].position = ray.origin + ray.direction * hitResult.dist;
 					rayIntersectionsStorage[ index ].dist = hitResult.dist;
 					rayIntersectionsStorage[ index ].normal = hitResult.normal.xyz;
 					rayIntersectionsStorage[ index ].side = hitResult.side;

@@ -1,3 +1,5 @@
+import { enableWideNodes } from './nodes/WideBVH.js';
+import { NativeTraversal, packTraversalScene } from './NativeTraversal.js';
 import { pipelineWgslTagFn } from 'three-mesh-bvh/webgpu';
 import { Box3, DataTexture, LinearFilter, Vector2, Scene, PerspectiveCamera, Color, NoToneMapping, FloatType, Timer, StorageTexture, MeshBasicNodeMaterial, Matrix4, WebGPUCoordinateSystem } from 'three/webgpu';
 import { uv, uniform, varying } from 'three/tsl';
@@ -379,6 +381,62 @@ export class WebGPUPathTracer {
 	 * @type {Texture|null}
 	 * @readonly
 	 */
+	set motionPass( pass ) {
+
+		this._pathTracer.motionPass = pass;
+
+	}
+
+	// Rasterize the same transformed triangles, vertex addresses and material
+	// sides as the WaveFront kernels. Keep the index order of coincident prints.
+	createMotionSurface() {
+
+		const data = this._bvhData;
+		const { storage, structs, materials } = data;
+		const scene = packTraversalScene( data );
+		if ( ! scene ) throw new Error( 'Missing motion geometry' );
+		const packed = new Uint32Array( scene.buffer, 4 );
+		const vertices = storage.traceTriangles.proxyNode.value.array;
+		const transforms = storage.transforms.proxyNode.value.array;
+		const source = storage.attributes.proxyNode.value.array;
+		const attributes = new Float32Array( source.buffer, source.byteOffset, source.length );
+		const buffer = storage.materials.proxyNode.value.array;
+		const properties = new Float32Array( buffer.buffer, buffer.byteOffset, buffer.length );
+		const stride = structs.attributes.getLength();
+		const transformStride = structs.transform.getLength();
+		const materialStride = structs.material.getLength();
+		const member = name => structs.attributes.membersLayout.findIndex( item => item.name === name ) * 4;
+		const normal = member( 'normal' ), uv = member( 'uv' );
+		const triangles = new Uint32Array( packed.length / 12 * 16 );
+		const floats = new Float32Array( triangles.buffer );
+		const matrix = new Matrix4();
+		for ( let i = 0, j = 0; i < packed.length; i += 12, j += 16 ) {
+
+			const object = packed[ i + 3 ], triangle = packed[ i + 7 ];
+			const transform = object * transformStride;
+			const material = transforms[ transform + 33 ];
+			triangles.set( packed.subarray( i, i + 12 ), j );
+			for ( let k = 3; k < 12; k += 4 ) triangles[ j + k ] = vertices[ triangle * 12 + k ];
+			triangles[ j + 12 ] = object;
+			triangles[ j + 13 ] = material;
+			floats[ j + 14 ] = properties[ material * materialStride + 52 ];
+			if ( ! i || packed[ i - 9 ] !== object ) {
+
+				matrix.fromArray( new Float32Array( transforms.buffer, transforms.byteOffset, transforms.length ), transform );
+				floats[ j + 15 ] = Math.sign( matrix.determinant() );
+
+			} else floats[ j + 15 ] = floats[ j - 1 ];
+
+		}
+		const renderer = this._renderer;
+		return {
+			device: renderer.backend.device, triangles, attributes, transforms, materials, stride, normal, uv,
+			selection: ( width, height ) => this._pathTracer.motionSelection( width, height ),
+			texture: texture => renderer.backend.get( texture ).texture,
+		};
+
+	}
+
 	get diffuseTarget() { return this._pathTracer.diffuseTarget ?? null; }
 
 	get target() {
@@ -715,7 +773,12 @@ export class WebGPUPathTracer {
 		} );
 
 		// Build TLAS and compute functions
-		const bvhData = new PathtracerBVHComputeData( scene, { studioBvh: this._renderer.studioRenderPipeline?.bvh } );
+		const bvhData = new PathtracerBVHComputeData( scene, {
+			studioBvh: this._renderer.studioRenderPipeline?.bvh,
+			// The reduced surface kernel is faster on Apple GPUs, but regresses
+			// substantially on RTX Vulkan. Keep the general shader elsewhere.
+			specializeMaterials: this._renderer.backend.device.adapterInfo?.vendor === 'apple',
+		} );
 		bvhData.update();
 		bvhData.textureAtlas.setTextures( this._renderer, bvhData.textures );
 
@@ -729,6 +792,7 @@ export class WebGPUPathTracer {
 		this.scene = scene;
 		this._bvhData = bvhData;
 		this._pathTracer.setBVHData( bvhData );
+		this._pathTracer.nativeTraversal?.updateGeometry( bvhData );
 		this.setCamera( camera );
 		this.updateEnvironment();
 		this.updateLights();
@@ -838,7 +902,13 @@ export class WebGPUPathTracer {
 	updateMaterials() {
 
 		const { _bvhData, _renderer } = this;
-		_bvhData.updateMaterials();
+		if ( _bvhData.updateMaterials() ) {
+
+			_bvhData.useTransparencyRaycastFn();
+			this._pathTracer.setBVHData( _bvhData );
+
+		}
+
 		_bvhData.textureAtlas.setTextures( _renderer, _bvhData.textures );
 		this.reset();
 
@@ -853,6 +923,7 @@ export class WebGPUPathTracer {
 
 		this.scene.updateMatrixWorld( true );
 		this._bvhData.updateTransforms();
+		this._pathTracer.nativeTraversal?.updateGeometry( this._bvhData );
 		this.reset();
 
 	}
@@ -971,33 +1042,67 @@ export class WebGPUPathTracer {
 
 	}
 
-	// A native session owns tracing and returns a complete linear frame. Keep
-	// Studio's existing OIDN guides, tone mapping and canvas presentation.
-	setNativeScene( scene, camera ) {
+	/** Bind a persistent intersection worker to this Studio scene. */
+	async connectTraversal( host, reservation ) {
 
-		this.scene = scene;
-		this.camera = camera;
-		this._denoiser?.setScene( scene, camera );
+		if ( ! this._pathTracer.sparseAccumulation ) return null;
+		if ( reservation !== undefined ) {
+
+			if ( ! reservation || ! packTraversalScene( this._bvhData, true ) ) return null;
+			const traversal = new NativeTraversal( reservation, this._bvhData );
+			// Software traversal binds the original BVH from the graph. Ray
+			// Query must replace the probe with the full scene before dispatch.
+			traversal.updateGeometry( this._bvhData );
+			this._pathTracer.nativeTraversal = traversal;
+			return reservation.backend;
+
+		}
+		const scene = packTraversalScene( this._bvhData );
+		if ( ! scene ) return null;
+		const worker = await host.open( scene );
+		if ( ! worker ) return null;
+		this._pathTracer.nativeTraversal = new NativeTraversal( worker, this._bvhData );
+		return worker.backend;
 
 	}
 
-	presentNativeFrame( frame, present ) {
+	get nativeTiming() { return this._pathTracer.nativeTraversal?.timing; }
 
-		const denoiser = this._denoiser;
-		if ( denoiser && ! denoiser.complete && ! denoiser.running && ! denoiser.preparation ) {
+	get nativeDenoiseMs() { return this._pathTracer.nativeTraversal?.filterMs; }
 
-			denoiser.update( frame );
+	takeNativePixels() {
 
-		}
+		const traversal = this._pathTracer.nativeTraversal;
+		const pixels = traversal?.pixels;
+		if ( pixels ) traversal.pixels = null;
+		return pixels;
 
-		if ( present ) {
+	}
 
-			const quad = this._blitQuad;
-			quad.material.fromTexture = this._lowResTarget;
-			quad.material.texture = denoiser?.texture ?? frame;
-			quad.material.opacity = 1;
-			quad.material.transition = 1;
-			quad.render( this._renderer );
+	async prepareNativeOidn( guides, createNetwork, preview, samples ) {
+
+		const backend = this._renderer.backend;
+		const textures = Promise.resolve( guides ).then( list => list.map( t => backend.get( t ).texture ) );
+		await this._pathTracer.nativeTraversal.prepareOidn( backend.device, textures, createNetwork, preview, samples );
+
+	}
+
+	async renderSampleAsync( { present = true, target = this.maxSamples, lightingAt, motionLighting = false } = {} ) {
+
+		const tracer = this._pathTracer;
+		if ( this.pause || ! tracer.nativeTraversal ) return this.renderSample( { present } );
+		const updated = await tracer.nativeTraversal.step( tracer, target, present, lightingAt, motionLighting );
+		if ( typeof updated === 'object' ) return updated;
+		// Counts-only replies have not submitted anything to the local WebGPU queue.
+		if ( ! updated ) return false;
+		this.pause = true;
+		try {
+
+			this.renderSample( { present } );
+
+		} finally {
+
+			this.pause = false;
 
 		}
 
@@ -1005,6 +1110,11 @@ export class WebGPUPathTracer {
 
 	/** Precompile the current offline graph without accumulating or displaying samples. */
 	async prepareAsync() {
+
+		// Resolve the native backend first: hardware traversal needs the
+		// original hierarchy only for instance/triangle mapping.
+		if ( this._bvhData && this._renderer.backend.device.adapterInfo?.vendor === 'apple' && this._pathTracer.nativeTraversal?.worker.backend !== 'ray-query' &&
+			enableWideNodes( this._bvhData ) ) this._pathTracer.setBVHData( this._bvhData );
 
 		const pause = this.pause;
 		this.pause = true;
@@ -1083,7 +1193,9 @@ export class WebGPUPathTracer {
 
 		// check if we should be in low res mode and calculate the target size
 		let { width, height } = size;
-		const lowResMode = this._resetTime < renderDelay || ( firstFrame && dynamicLowRes && minSamples !== 0 );
+		// A motion pass has already selected its grid. setSize above can reset
+		// the clock to -1, even with a zero delay, on the first resized frame.
+		const lowResMode = ! pathTracer.motionPass && ! pathTracer.nativeTraversal && ( this._resetTime < renderDelay || ( firstFrame && dynamicLowRes && minSamples !== 0 ) );
 		if ( lowResMode ) {
 
 			width = Math.ceil( lowResScale * width );

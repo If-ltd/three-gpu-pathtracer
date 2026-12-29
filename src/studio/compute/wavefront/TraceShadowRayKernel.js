@@ -5,7 +5,7 @@ import { ComputeKernel } from '../ComputeKernel.js';
 import { storage, globalId } from 'three/tsl';
 import { proxy, wgslTagFn } from 'three-mesh-bvh/webgpu';
 import { rngInit } from '../../nodes/random.wgsl.js';
-import { rayQueueStruct, intersectionResultStruct } from './structs.js';
+import { rayQueueStruct, shadowIntersectionResultStruct } from './structs.js';
 
 // Pure BVH traversal over the queued shadow rays. Uses a first-hit traversal without face culling
 // ( no dedicated any-hit traversal exists yet ); LogicKernel decides occlusion by comparing the
@@ -18,7 +18,7 @@ export class TraceShadowRayKernel extends ComputeKernel {
 			bvhData: { value: null },
 
 			shadowRayQueue: storage( new StorageBufferAttribute( 1, 1 ), rayQueueStruct ),
-			shadowRayIntersectionsStorage: storage( new StorageBufferAttribute( 1, 1 ), intersectionResultStruct ),
+			shadowRayIntersectionsStorage: storage( new StorageBufferAttribute( 1, 1 ), shadowIntersectionResultStruct ),
 
 			globalId: globalId,
 		};
@@ -49,7 +49,6 @@ export class TraceShadowRayKernel extends ComputeKernel {
 				if ( ${ raycastShadowFn }( ray, &hitResult ) ) {
 
 					shadowRayIntersectionsStorage[ index ].objectIndex = i32( hitResult.objectIndex );
-					shadowRayIntersectionsStorage[ index ].dist = hitResult.dist;
 
 				} else {
 

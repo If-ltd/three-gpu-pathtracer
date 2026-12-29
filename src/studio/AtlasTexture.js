@@ -220,6 +220,7 @@ export class AtlasTexture {
 		this.textureInfo = [ new Vector4() ];
 
 		this.hashes = [];
+		this.pageVersions = [];
 		this.placements = [];
 		this.quadMesh = new QuadMesh( new MeshBasicMaterial() );
 		this.quadMesh.material.blending = NoBlending;
@@ -272,8 +273,42 @@ export class AtlasTexture {
 		}
 
 		this.hashes = hashes;
+		this.pageVersions = Array.from( { length: pageCount }, () => ( { id: Symbol() } ) );
+		this.sources = textures.map( texture => texture.source );
 
 		this._buildCallerTextureInfo( order );
+
+	}
+
+	// The print baker keeps its Texture and Source identities and UV transforms.
+	// NoBlending overwrites the complete tile, including newly transparent pixels.
+	updatePrints( renderer, updates ) {
+
+		const textures = updates.map( update => update.texture );
+
+		const indices = textures.map( texture => {
+
+			const index = this.sources.indexOf( texture.source );
+			if ( index < 0 ) throw new Error( 'Unbound print texture' );
+			return index;
+
+		} );
+		const placements = indices.map( index => this.placements[ index ] );
+		this._renderTextures( renderer, textures, placements, false );
+		this.hashes = this.hashes.slice();
+		this.pageVersions = this.pageVersions.slice();
+		for ( const [ i, index ] of indices.entries() ) {
+
+			this.hashes[ index ] = getTextureHash( textures[ i ] );
+			const { page, w, h } = placements[ i ];
+			const { texture, x, y, width, height } = updates[ i ];
+			// A one-to-one, unflipped full page preserves source texel coordinates.
+			// Shared or resampled tiles must transfer the complete rendered layer.
+			const direct = w === this.width && h === this.height && texture.width === w && texture.height === h && ! texture.flipY;
+			this.pageVersions[ page ] = { id: Symbol(), previous: this.pageVersions[ page ].id,
+				rect: direct ? [ x, y, width, height ] : null };
+
+		}
 
 	}
 
@@ -409,7 +444,7 @@ export class AtlasTexture {
 
 	}
 
-	_renderTextures( renderer, textures, placements ) {
+	_renderTextures( renderer, textures, placements, clear = true ) {
 
 		const { quadMesh, renderTarget, width, height } = this;
 
@@ -428,7 +463,7 @@ export class AtlasTexture {
 		renderer.setClearColor( 0, 0 );
 
 		// clear the pages
-		for ( let i = 0, l = renderTarget.depth; i < l; i ++ ) {
+		for ( let i = 0, l = clear ? renderTarget.depth : 0; i < l; i ++ ) {
 
 			renderTarget.viewport.set( 0, 0, width, height );
 			renderTarget.scissor.set( 0, 0, width, height );

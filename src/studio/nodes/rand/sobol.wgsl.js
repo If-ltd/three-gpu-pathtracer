@@ -16,7 +16,7 @@ const sobolPixelIndex = uint( 0 ).toVar( 'sobolPixelIndex' );
 const sobolPathIndex = uint( 0 ).toVar( 'sobolPathIndex' );
 const sobolBounceIndex = uint( 0 ).toVar( 'sobolBounceIndex' );
 
-const getMaskedSobolFunc = pipelineWgslFn(184, ["\n\tfn getMaskedSobol( index: u32, directions: array<u32, 32> ) -> u32 {\n\n\t\tvar X = 0u;\n\t\tfor ( var bit = 0u; bit < 32u; bit ++ ) {\n\n\t\t\tlet mask = ( index >> bit ) & 1u;\n\t\t\tX ^= mask * directions[ bit ];\n\n\t\t}\n\t\treturn X;\n\n\t}\n"], [], []);
+const getMaskedSobolFunc = pipelineWgslFn(184, ["\n\tfn getMaskedSobol( index: u32, directions: array<u32, 32> ) -> u32 {\n\n\t\t// generateSobolPoint reduces the index modulo 256 * 256. Static\n\t\t// indexing avoids materializing a private direction array on Metal.\n\t\tvar X = 0u;\n\t\tX ^= ((index >> 0u) & 1u) * directions[0];\n\t\tX ^= ((index >> 1u) & 1u) * directions[1];\n\t\tX ^= ((index >> 2u) & 1u) * directions[2];\n\t\tX ^= ((index >> 3u) & 1u) * directions[3];\n\t\tX ^= ((index >> 4u) & 1u) * directions[4];\n\t\tX ^= ((index >> 5u) & 1u) * directions[5];\n\t\tX ^= ((index >> 6u) & 1u) * directions[6];\n\t\tX ^= ((index >> 7u) & 1u) * directions[7];\n\t\tX ^= ((index >> 8u) & 1u) * directions[8];\n\t\tX ^= ((index >> 9u) & 1u) * directions[9];\n\t\tX ^= ((index >> 10u) & 1u) * directions[10];\n\t\tX ^= ((index >> 11u) & 1u) * directions[11];\n\t\tX ^= ((index >> 12u) & 1u) * directions[12];\n\t\tX ^= ((index >> 13u) & 1u) * directions[13];\n\t\tX ^= ((index >> 14u) & 1u) * directions[14];\n\t\tX ^= ((index >> 15u) & 1u) * directions[15];\n\t\treturn X;\n\n\t}\n"], [], []);
 
 // functions to generate multi-dimensions variables of the same functions
 // to support 1, 2, 3, and 4 dimensional sobol sampling.

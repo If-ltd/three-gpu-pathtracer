@@ -1,7 +1,7 @@
 // Binned SAH. Leaves address contiguous runs of reordered world-space triangles.
 // Internal nodes store the left child. Its sibling is allocated alongside it.
 use super::VERTEX_BYTES;
-const TRI: usize = 3 * VERTEX_BYTES;
+
 const BINS: usize = 12;
 const LEAF: usize = 4;
 
@@ -121,12 +121,17 @@ fn split(nodes: &mut Vec<Node>, index: usize, prims: &mut [Primitive], offset: u
 }
 
 pub fn build(vertices: &mut Vec<u8>) -> Vec<u8> {
+    build_strided(vertices, VERTEX_BYTES)
+}
+
+pub fn build_strided(vertices: &mut Vec<u8>, stride: usize) -> Vec<u8> {
+    let tri = 3 * stride;
     let mut prims: Vec<_> = vertices
-        .chunks_exact(TRI)
+        .chunks_exact(tri)
         .enumerate()
         .map(|(id, t)| {
             let mut bounds = Bounds::EMPTY;
-            for v in t.chunks_exact(VERTEX_BYTES) {
+            for v in t.chunks_exact(stride) {
                 let p = std::array::from_fn(|i| {
                     f32::from_le_bytes(v[4 * i..4 * i + 4].try_into().unwrap())
                 });
@@ -143,7 +148,7 @@ pub fn build(vertices: &mut Vec<u8>) -> Vec<u8> {
     split(&mut nodes, 0, &mut prims, 0, 0);
     let mut reordered = Vec::with_capacity(vertices.len());
     for p in prims {
-        reordered.extend_from_slice(&vertices[p.id * TRI..(p.id + 1) * TRI]);
+        reordered.extend_from_slice(&vertices[p.id * tri..(p.id + 1) * tri]);
     }
     *vertices = reordered;
     let mut bytes = Vec::with_capacity(32 * nodes.len());

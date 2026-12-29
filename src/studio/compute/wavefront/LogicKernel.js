@@ -15,7 +15,7 @@ import {
 } from '../../nodes/random.wgsl.js';
 import { ENVIRONMENT_LIGHT_TYPE, LIGHT_FAR_DISTANCE, isMISWeightLightFn } from '../../nodes/lights.wgsl.js';
 import { lightRecordStruct, scatterRecordStruct } from '../../nodes/structs.wgsl.js';
-import { rayDataStruct, intersectionResultStruct, rayQueueAtomicStruct } from './structs.js';
+import { rayDataStruct, intersectionResultStruct, shadowIntersectionResultStruct, rayQueueAtomicStruct } from './structs.js';
 import { SAMPLE_COUNT_MASK, SAMPLE_DISPATCHED_FLAG } from '../../constants.js';
 
 // Path logic over the persistent slot pool: resolves the previous frame's shadow and bounce trace
@@ -51,7 +51,7 @@ export class LogicKernel extends ComputeKernel {
 
 			rayDataStorage: storage( new StorageBufferAttribute( 1, 1 ), soa ? 'uint' : rayDataStruct ),
 			rayIntersectionsStorage: storage( new StorageBufferAttribute( 1, 1 ), intersectionResultStruct ),
-			shadowRayIntersectionsStorage: storage( new StorageBufferAttribute( 1, 1 ), intersectionResultStruct ),
+			shadowRayIntersectionsStorage: storage( new StorageBufferAttribute( 1, 1 ), shadowIntersectionResultStruct ),
 
 			globalId: globalId,
 		};
@@ -302,7 +302,8 @@ export class LogicKernel extends ComputeKernel {
 
 							let ruv = ${ rand3 }( ${ RNG_INDEX_DIRECT_LIGHT_SAMPLE } );
 							var selectionPdf = 0.0;
-							let lightIndex = ${ selectLightFn }( hitResult.position, envWeight, ruv.x, &selectionPdf );
+							let hitPosition = input.origin + input.direction * hitResult.dist;
+							let lightIndex = ${ selectLightFn }( hitPosition, envWeight, ruv.x, &selectionPdf );
 							if ( selectionPdf > 0.0 ) {
 
 								var lightRec: ${ lightRecordStruct };
@@ -318,7 +319,7 @@ export class LogicKernel extends ComputeKernel {
 
 								} else {
 
-									lightRec = ${ randomLightSampleFn }( lightIndex, hitResult.position, ruv.yz );
+									lightRec = ${ randomLightSampleFn }( lightIndex, hitPosition, ruv.yz );
 
 								}
 

@@ -1,10 +1,95 @@
 # Native wgpu offline renderer
 
+## Studio WaveFront worker
+
+ERP uses `auto --resident`. Three resolves the Studio WASM/TSL programs and
+bindings for the current camera. The worker compiles these WGSL programs and
+executes path initialization, logic, materials, primary and shadow traversal,
+adaptive classification, sample reduction and accumulation on one wgpu device.
+Software uses the Studio BVH and compact triangle buffers. Ray Query uses
+non-opaque geometry and replaces just the two BVH walks. Every candidate passes
+through the same Studio local triangle, side, opacity and shadow tests.
+
+Resident commands have a little-endian u32 operation and session ID.
+Budget (4, ID 0) reads the selected adapter before the first open or between
+sessions. Four little-endian u64 values describe the storage binding limit,
+estimated working set headroom (zero if unknown), geometry payload budget and
+packet budget, in bytes. An all-zero reply means no usable device. The packet
+limit applies to expanded uploads too. Other operations use nonzero IDs.
+Open (1) sends a scene and returns the backend byte. Step (2) sends a batch
+and receives a frame. Close (3) returns one zero byte and frees session state.
+Two independent sessions can interleave batches. They share a device, compiled
+pipelines, a bounded sampled texture cache and matching acceleration structures.
+Within a session a graph can reference previous read-only resource slots, omit
+unchanged programs and supply updated world triangles at the geometry offset.
+The single-session `--wavefront` replay mode omits command headers.
+
+The scene handshake supplies world-space triangles with object and triangle
+IDs. Each request has four little-endian u32 fields (payload length, JSON
+length, requested samples, presentation request). A new capture supplies the graph
+and packed resources. Subsequent requests have no payload. A reply contains
+the byte length, six Studio counters, stage and active pixel count, then
+optional tightly packed linear color and diffuse planes. A request of 0
+returns counters only, 1 requests RGBA32F and values of 2 or greater request
+an RGBA16F pair once that sample count is reached. Completion returns RGBA32F or a pair of
+RGBA16F planes for packed, filtered lighting. Do not expose this shader interface to
+untrusted origins. The graph depends on the pinned Three binding ABI.
+
+On standard Metal the precompile reply reports device capabilities before
+compilation finishes. The ordered worker compiles the exact sources into its
+device cache before processing the next request. Any outstanding compile time
+can therefore appear in the first render round trip. Matrix mode still waits
+for subgroup validation before replying.
+
+Byte one of the precompile reply advertises compact uploads. When the graph
+includes `uploadBytes`, offsets are relative to the expanded payload. While
+the remaining payload is shorter than the remaining output, read three u32s
+(literal word count, repeated word count, fill value), copy the literal words
+that follow, then emit the repeated value. Copy the equal-length tail directly.
+Older workers receive uncompressed packets.
+
+Byte two advertises in-place pool growth on Metal software traversal.
+The optional second stage marked `growAfterPreview` starts after returning
+the preview. It adds slots from the pixel queue, keeping the first stage's
+sample limit and live paths. Reaching that limit directly skips the growth
+stage and proceeds to the regular adaptive classification.
+
+A graph can opt into `sparseLighting` for packed OIDN replies. Tags `OIZN`
+(preview) and `OIZH` (final) omit bitwise zero blocks across both RGBA16F
+planes. Each remaining run has a 16-byte header (little-endian byte offset,
+byte length, eight reserved bytes) and literal bytes. Fill gaps with zeros.
+Dense frames retain the original tags and layout.
+
+For an A/B test, start the worker with `MODA_METAL_OIDN_MATRIX=1`.
+A compatible Apple Metal device advertises FP32 8×8 cooperative matrices
+in byte zero of the 32-byte precompile reply after confirming 32-lane
+subgroups. The renderer then pairs matrix convolutions with the matching
+weight layout. Leave this unset for the standard Metal convolution path.
+The option does not change traversal selection or browser rendering.
+
+Set `MODA_WAVEFRONT_PROFILE` to a writable JSONL file path before starting
+a worker to time each dispatch on adapters with in-pass timestamp queries.
+Each appended row reports GPU time by program in `kernels_ms` and batch
+wall time, output bytes and progress in `batch`. Identical programs share
+the first label. The frame timings separate encoding and submission
+(`frame_submit_ms`) from the wait for mapped results (`frame_wait_map_ms`).
+The wait includes GPU denoising and copies. Writing the mapped payload
+to the pipe is timed separately in `frame_write_ms`. OIDN dispatches appear under
+`oidn-*` in GPU timings. Browser work and graph setup are excluded.
+Leave the variable unset for normal rendering.
+
+The `--candidates` protocol is retained for isolated traversal tests and
+adapter timing. Other capable adapters outside the Windows RTX and Apple M-series (M1/M2 BVH, M3+ Ray Query when available)
+rules compare three timings per backend after warmup on 4096 centroid rays.
+Run `node --test native/candidates.test.js` after a release build.
+
+## Standalone offline renderer
+
 This experimental Three.js renderer runs complete paths on one native device.
 Rust owns acceleration structures, buffers, compute passes, accumulation and
 optional filtering. A Node session uploads one immutable scene, sends a small
 camera and sampling block for each view, and reads one linear RGBA32F frame.
-It does not exchange individual rays with the browser. Studio's ERP preload uses the session protocol for compatible scenes.
+The standalone protocol and shader are separate from the ERP WaveFront worker.
 Standard browsers retain the Studio WebGPU pipeline.
 
 ## Run

@@ -16,9 +16,16 @@ pub fn select(request: &str, available: bool, name: &str, windows: bool) -> Resu
         "auto" if !available => Ok(Bvh),
         "auto" => {
             let mut words = name.split_whitespace();
-            if words.next() == Some("Apple") && matches!(words.next(), Some("M1" | "M2")) {
-                Ok(Bvh)
-            } else if windows && name.split_whitespace().any(|word| word == "RTX") {
+            if words.next() == Some("Apple") {
+                if let Some(generation) = words
+                    .next()
+                    .and_then(|w| w.strip_prefix('M'))
+                    .and_then(|n| n.parse::<u32>().ok())
+                {
+                    return Ok(if generation >= 3 { Query } else { Bvh });
+                }
+            }
+            if windows && name.split_whitespace().any(|word| word == "RTX") {
                 Ok(Query)
             } else {
                 Ok(Measure)
@@ -36,7 +43,10 @@ fn capability_precedes_model_and_explicit_requests_are_strict() {
         ("NVIDIA GeForce RTX 3070", true, false, Bvh),
         ("Apple M1 Pro", false, true, Bvh),
         ("Apple M2 Max", false, true, Bvh),
-        ("Apple M10", false, true, Measure),
+        ("Apple M3", false, true, Query),
+        ("Apple M3 Pro", false, false, Bvh),
+        ("Apple M4 Max", false, true, Query),
+        ("Apple M10", false, true, Query),
         ("AMD Radeon", true, true, Measure),
     ] {
         assert_eq!(select("auto", available, name, windows).unwrap(), expected);

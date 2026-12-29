@@ -15,7 +15,7 @@ import { CopyBufferKernel } from './compute/CopyBufferKernel.js';
 import { EquirectHdrInfoNode } from './EquirectHdrInfoNode.js';
 import { EquirectBackgroundInfo } from './EquirectBackgroundInfo.js';
 import { LightsInfoNode } from './LightsInfoNode.js';
-import { rayDataStruct, intersectionResultStruct, rayQueueStruct, PIXEL_QUEUE_HEADER } from './compute/wavefront/structs.js';
+import { rayDataStruct, intersectionResultStruct, shadowIntersectionResultStruct, rayQueueStruct, PIXEL_QUEUE_HEADER } from './compute/wavefront/structs.js';
 import { PathTracerBackend } from './PathTracerBackend.js';
 import { FILTER_GLOSSY_DISABLED } from './nodes/material.wgsl.js';
 import {
@@ -92,6 +92,9 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 
 		// pixel indices waiting for a free path slot, sized to the resolution
 		this.pixelQueue = null;
+		this.motionPass = null;
+		this.supportsMotionTiles = Boolean( pipelineShaders?.wavefront );
+		this.selection = new StorageBufferAttribute( new Uint32Array( 1 ), 1 );
 
 		// reduction target for the per pixel sample counts, read back asynchronously
 		this.sampleCountersStorage = new StorageBufferAttribute( new Uint32Array( SAMPLE_COUNTER_LENGTH ), SAMPLE_COUNTER_LENGTH );
@@ -133,7 +136,21 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 
 		if ( this._compilePromiseList ) {
 
-			this._compilePromiseList.push( this.renderer.compileComputeAsync( node ) );
+			if ( this.nativeTraversal && ! this.motionPass ) {
+
+				// Build WGSL only. Native recording updates bindings and dispatch
+				// sizes through Three, but only wgpu executes these compute nodes.
+				for ( const kernel of Array.isArray( node ) ? node : [ node ] ) {
+
+					this._compilePromiseList.push( this.renderer._nodes.getForComputeAsync( kernel ) );
+
+				}
+
+			} else {
+
+				this._compilePromiseList.push( this.renderer.compileComputeAsync( node ) );
+
+			}
 
 		} else {
 
@@ -185,6 +202,13 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 		const failed = results.find( result => result.status === 'rejected' );
 		if ( failed ) throw failed.reason;
 
+		if ( this.nativeTraversal && ! this.motionPass ) {
+
+			const programs = results.map( result => result.value.computeShader );
+			this.nativeTraversal.precompile( [ ...new Set( programs ) ] );
+
+		}
+
 	}
 
 	resetSeed() {
@@ -196,6 +220,7 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 	reset() {
 
 		super.reset();
+		this.nativeTraversal?.reset();
         this._adaptiveGeneration++;
 		this._samplesPromise = null;
 
@@ -337,12 +362,15 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 		this.lightsInfo.dispose();
 
 		this.rayDataStorage?.dispose();
+		this.nativeTraversal?.dispose();
 		this.rayQueue?.dispose();
 		this.shadowRayQueue?.dispose();
 		this.rayIntersectionsStorage?.dispose();
 		this.shadowRayIntersectionsStorage?.dispose();
 		this.sampleCountersStorage.dispose();
 		this.pixelQueue?.dispose();
+		this.selection.dispose();
+		this.motionBuffer?.dispose();
 		this.outputStorage?.dispose();
         this.adaptiveMoments?.dispose(); this.adaptiveRisk?.dispose(); this.adaptiveTargets?.dispose();
         this.adaptiveSamplingKernel.dispose(); this.clearAdaptiveQueueKernel.dispose();
@@ -447,7 +475,7 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 		const rayIntersectionsStorage = new StorageBufferAttribute( capacity, intersectionResultStruct.getLength() );
 		rayIntersectionsStorage.name = 'Ray Intersections';
 
-		const shadowRayIntersectionsStorage = new StorageBufferAttribute( capacity, intersectionResultStruct.getLength() );
+		const shadowRayIntersectionsStorage = new StorageBufferAttribute( capacity, shadowIntersectionResultStruct.getLength() );
 		shadowRayIntersectionsStorage.name = 'Shadow Ray Intersections';
 
 		const copyCount = Math.min( count, previousCount );
@@ -518,6 +546,21 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 
 	}
 
+	motionSelection( width, height ) {
+
+		const words = 1 + 2 * Math.ceil( width / 4 ) * Math.ceil( height / 4 );
+		if ( ! this.motionBuffer || this.motionBuffer.array.length < words ) {
+
+			this.motionBuffer?.dispose();
+			this.motionBuffer = new StorageBufferAttribute( new Uint32Array( words ), 1 );
+
+		}
+		const STORAGE_ATTRIBUTE = 3; // Three AttributeType.STORAGE
+		this.renderer._attributes.update( this.motionBuffer, STORAGE_ATTRIBUTE );
+		return this.renderer.backend.get( this.motionBuffer ).buffer;
+
+	}
+
 	*createRenderTask() {
 
 		const {
@@ -554,7 +597,23 @@ export class WaveFrontPathTracer extends PathTracerBackend {
             }
             logicKernel.diffuseTarget = this.diffuseTarget;
         }
-        this.activePixelCount = pixelCount;
+		const motion = this.motionPass;
+		if ( motion && ( ! this.supportsMotionTiles || ! this.motionBuffer || motion.width !== targetDimensions.x ||
+			motion.height !== targetDimensions.y || motion.count < 1 || motion.count > pixelCount || this.maxSamples !== 1 ) ) {
+
+			throw new Error( 'Invalid G-buffer view for WaveFront' );
+
+		}
+		const selection = motion ? this.motionBuffer : this.selection;
+		if ( populatePixelIndicesKernel.selection !== selection ) {
+
+			populatePixelIndicesKernel.selection = selection;
+			populatePixelIndicesKernel.needsUpdate = true;
+
+		}
+		this.activePixelCount = motion ? motion.count : pixelCount;
+		let primary = motion && ! this._compilePromiseList;
+		if ( this.supportsMotionTiles ) materialKernel.centerPrimary = motion ? 1 : 0;
         this.adaptiveStage = this.adaptiveSampling ? Math.min(16, this.maxSamples) : this.maxSamples;
         if (this.adaptiveSampling) {
             if (!this.adaptiveMoments || this.adaptiveMoments.width !== targetDimensions.x * 2 || this.adaptiveMoments.height !== targetDimensions.y) {
@@ -697,7 +756,17 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 					rayDispatchConverter.kernel, traceRayKernel.kernel,
 					shadowDispatchConverter.kernel, traceShadowRayKernel.kernel,
 				];
-				if ( batch ) {
+				if ( primary ) {
+
+					// Only the first queue consists entirely of camera rays. All
+					// transmitted, alpha continuation and secondary rays use the BVH.
+					const start = batch ? [ logicKernel.kernel, ...computeList.slice( 2, - 4 ) ] : computeList.slice( 0, - 4 );
+					this._compute( start );
+					const backend = this.renderer.backend;
+					motion.trace( backend.get( rayQueue ).buffer, backend.get( rayIntersectionsStorage ).buffer, rayCount );
+					primary = false;
+
+				} else if ( batch ) {
 
 					this._compute( [ logicKernel.kernel, ...computeList.slice( 2 ) ] );
 
@@ -718,6 +787,8 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 	// Reduces the per pixel sample counts and reads them back. Runs a full resolution pass, so it
 	// only happens when asked for.
 	getSampleCountsAsync() {
+
+		if ( this.nativeTraversal && ! this.motionPass ) return Promise.resolve( this.nativeTraversal.counts );
 
 		// share the in flight measurement rather than dispatching another
 		if ( this._samplesPromise === null ) {
@@ -746,10 +817,7 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 
 		const {
 			renderer,
-			sampleCountTarget,
 			sampleCountersStorage,
-			primeSampleCountersKernel,
-			tallySampleCountsKernel,
 		} = this;
 
 		if ( ! renderer.initialized || this.lowResMode ) {
@@ -758,17 +826,7 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 
 		}
 
-		primeSampleCountersKernel.counters = sampleCountersStorage;
-		this._compute( primeSampleCountersKernel.kernel, [ 1, 1, 1 ] );
-
-		tallySampleCountsKernel.counters = sampleCountersStorage;
-		tallySampleCountsKernel.sampleCountTarget = sampleCountTarget;
-        tallySampleCountsKernel.stageSamples = this.adaptiveStage;
-		this._compute(
-			tallySampleCountsKernel.kernel,
-			tallySampleCountsKernel.getDispatchSize( sampleCountTarget.width, sampleCountTarget.height ),
-		);
-
+		this._tallySamples();
 		const buffer = await renderer.getArrayBufferAsync( sampleCountersStorage );
 		const counters = new Uint32Array( buffer );
 		const pixelCount = counters[ SAMPLE_COUNTER_PIXEL_COUNT ];
@@ -798,7 +856,23 @@ export class WaveFrontPathTracer extends PathTracerBackend {
 
 	}
 
-    async _advanceAdaptiveStage(generation) {
+	_tallySamples() {
+
+		const { sampleCountTarget, sampleCountersStorage, primeSampleCountersKernel, tallySampleCountsKernel } = this;
+		primeSampleCountersKernel.counters = sampleCountersStorage;
+		this._compute( primeSampleCountersKernel.kernel, [ 1, 1, 1 ] );
+
+		tallySampleCountsKernel.counters = sampleCountersStorage;
+		tallySampleCountsKernel.sampleCountTarget = sampleCountTarget;
+        tallySampleCountsKernel.stageSamples = this.adaptiveStage;
+		this._compute(
+			tallySampleCountsKernel.kernel,
+			tallySampleCountsKernel.getDispatchSize( sampleCountTarget.width, sampleCountTarget.height ),
+		);
+
+	}
+
+    _queueAdaptivePixels() {
         const kernel = this.adaptiveSamplingKernel;
         kernel.moments = this.adaptiveMoments; kernel.risk = this.adaptiveRisk;
         kernel.targets = this.adaptiveTargets; kernel.pixelQueue = this.pixelQueue;
@@ -807,6 +881,10 @@ export class WaveFrontPathTracer extends PathTracerBackend {
         this.clearAdaptiveQueueKernel.target = this.pixelQueue;
         this._compute(this.clearAdaptiveQueueKernel.kernel, [2]);
         this._compute(kernel.kernel, kernel.getDispatchSize(this.outputTarget.width, this.outputTarget.height));
+    }
+
+    async _advanceAdaptiveStage(generation) {
+        this._queueAdaptivePixels();
         // Read only the two header words, never download the full image or queue.
         const buffer = await this.renderer.getArrayBufferAsync(this.pixelQueue, null, 0, 8);
         if (generation !== this._adaptiveGeneration) return;

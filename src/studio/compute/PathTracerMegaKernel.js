@@ -211,8 +211,8 @@ export class PathTracerMegaKernel extends ComputeKernel {
 
 					if ( didHit ) {
 
-						let objectInfo = transforms[ hitResult.objectIndex ];
-						var materialInfo = ( *materials )[ objectInfo.materialIndex ];
+						let objectInfo = &transforms[ hitResult.objectIndex ];
+						let materialInfo = &( *materials )[ objectInfo.materialIndex ];
 
 						// a matte surface hit by the camera ray renders as a fully transparent
 						if ( materialInfo.matte != 0 && bounce == 0u ) {
@@ -221,10 +221,6 @@ export class PathTracerMegaKernel extends ComputeKernel {
 							break;
 
 						}
-
-						// apply per-object colors
-						materialInfo.color *= objectInfo.color.rgb;
-						materialInfo.opacity *= objectInfo.color.a;
 
 						let view = - ray.direction;
 						var vertexData = ${ sampleTrianglePointFn }( hitResult.barycoord, hitResult.indices.xyz );
@@ -237,7 +233,7 @@ export class PathTracerMegaKernel extends ComputeKernel {
 						// The smallest pdf seen along the path for the glossy filter is tracked below
 						let blurRoughness = sqrt( clamp( 1.0 - filterGlossy * minPdf, 0.0, 1.0 ) ) * 0.5;
 
-						var surface = ${ getSurfaceRecordFn }( materialInfo, vertexData, hitResult.side, hitResult.normal, view, blurRoughness );
+						var surface = ${ getSurfaceRecordFn }( objectInfo.materialIndex, objectInfo.color, vertexData, hitResult.side, hitResult.normal, view, blurRoughness, 0.0 );
 
 						// Stochastically pass through partially transparent surfaces by restarting
 						// the ray at the hit point, advancing the rng but not the bounce count.
